@@ -2,6 +2,7 @@
 """Boot under TCG and check serial output, including optional COM1 input."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -15,18 +16,22 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--panic", action="store_true")
     modes.add_argument("--echo", action="store_true")
+    modes.add_argument("--divide", action="store_true")
+    modes.add_argument("--fault", action="store_true")
+    parser.add_argument("--ram", default="256M", help="guest RAM size for QEMU")
     parser.add_argument("--serial-only", action="store_true")
     parser.add_argument("--uefi", type=Path, help="OVMF code firmware file")
     args = parser.parse_args()
     version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
-    expected = "MOUNTY_PANIC_HALTED" if args.panic else "MOUNTY_BOOT_OK"
-    forbidden = "MOUNTY_BOOT_OK" if args.panic else "MOUNTY_PANIC"
+    fatal = args.panic or args.divide or args.fault
+    expected = "MOUNTY_PANIC_HALTED" if fatal else "MOUNTY_BOOT_OK"
+    forbidden = "MOUNTY_BOOT_OK" if fatal else "MOUNTY_PANIC"
     if args.echo:
         expected = "End of input. CPU halted."
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "serial.log"
         cmd = [
-            args.qemu, "-accel", "tcg", "-m", "256M", "-boot", "d",
+            args.qemu, "-accel", "tcg", "-m", args.ram, "-boot", "d",
             "-cdrom", str(args.iso), "-display", "none", "-nic", "none",
             "-no-reboot", "-serial", "stdio", "-monitor", "none",
         ]
@@ -58,6 +63,27 @@ def main():
     print(data)
     video = "[skip] no supported framebuffer" if args.serial_only else "[ok] framebuffer "
     markers = [f"MountyOS {version} / x86_64", video, "[ok] tty0 ready", expected]
+    markers.append("[ok] GDT / TSS / IDT - INT3 returned")
+    if not args.divide:
+        markers.extend([
+            "[ok] Limine memory map:", "[ok] PMM:",
+            "[ok] VMM: new PML4, map / translate / unmap verified",
+        ])
+    if args.divide or args.fault:
+        markers.extend(["RIP=0x", "RSP=0x", "RFLAGS=0x", "RAX=0x", "R15=0x"])
+        if args.divide:
+            markers.append("CPU exception 0 (Divide error) error=0x0")
+        else:
+            markers.append("CPU exception 14 (Page fault) error=0x0")
+            probe = re.search(r"fault probe=(0x[0-9a-f]{16})", data)
+            if not probe or f"CR2={probe[1]}" not in data:
+                raise SystemExit("Page fault address did not match the unmapped page")
+    else:
+        markers.extend([
+            "[ok] Heap: 1024 KiB, allocation and free verified",
+            "[ok] PIC / PIT: IRQ0 at 100 Hz",
+            "[ok] Scheduler: 2 threads preempted, stacks reclaimed",
+        ])
     if args.panic:
         markers.extend(["MOUNTY_PANIC: panicked at kernel/src/main.rs:", "intentional boot test"])
     if args.echo:

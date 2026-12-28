@@ -12,7 +12,7 @@ ROOT := build/iso-root
 QEMU ?= qemu-system-x86_64
 TAR ?= tar
 
-.PHONY: all kernel image run test test-panic clean
+.PHONY: all kernel image run test test-panic test-exceptions clean
 all: image
 
 $(ARCHIVE):
@@ -49,12 +49,18 @@ test: image
 	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
-	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only
+	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only --ram 64M
 
 test-panic:
 	$(MAKE) image FEATURES="--features panic-test" ISO=build/panic.iso
 	python3 tests/boot.py build/panic.iso --qemu $(QEMU) --panic
 	python3 tests/boot.py build/panic.iso --qemu $(QEMU) --panic --serial-only
+
+test-exceptions:
+	$(MAKE) image FEATURES="--features divide-test" ISO=build/divide.iso
+	python3 tests/boot.py build/divide.iso --qemu $(QEMU) --divide
+	$(MAKE) image FEATURES="--features fault-test" ISO=build/fault.iso
+	python3 tests/boot.py build/fault.iso --qemu $(QEMU) --fault
 
 clean:
 	rm -rf build target

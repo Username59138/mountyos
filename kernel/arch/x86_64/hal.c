@@ -106,3 +106,47 @@ int serial_read(void) {
     __asm__ volatile ("pause");
     return -1;
 }
+
+REQUEST(".limine_requests") static volatile struct limine_memmap_request memory_map = {
+    .id = LIMINE_MEMMAP_REQUEST
+};
+REQUEST(".limine_requests") static volatile struct limine_hhdm_request direct_map = {
+    .id = LIMINE_HHDM_REQUEST
+};
+
+size_t memory_info(uintptr_t *offset) {
+    if (!memory_map.response || !direct_map.response) return 0;
+    *offset = direct_map.response->offset;
+    return memory_map.response->entry_count;
+}
+
+bool usable_region(size_t index, uintptr_t *start, uintptr_t *length) {
+    if (!memory_map.response || index >= memory_map.response->entry_count)
+        return false;
+    const struct limine_memmap_entry *entry = memory_map.response->entries[index];
+    if (!entry || entry->type != LIMINE_MEMMAP_USABLE) return false;
+    *start = entry->base;
+    *length = entry->length;
+    return true;
+}
+
+static void pic_write(uint16_t port, uint8_t value) {
+    outb(port, value);
+    outb(0x80, 0);
+}
+
+void timer_init(void) {
+    // Cascaded 8259 PIC, IRQ0..15 at vectors 32..47.
+    pic_write(0x20, 0x11); pic_write(0xa0, 0x11);
+    pic_write(0x21, 32);   pic_write(0xa1, 40);
+    pic_write(0x21, 4);    pic_write(0xa1, 2);
+    pic_write(0x21, 1);    pic_write(0xa1, 1);
+    pic_write(0x21, 0xff); pic_write(0xa1, 0xff);
+    // PIT channel 0, rate generator, approximately 100 Hz.
+    const uint16_t divisor = 11932;
+    outb(0x43, 0x34);
+    outb(0x40, divisor & 0xff);
+    outb(0x40, divisor >> 8);
+    outb(0x21, 0xfe);
+}
+void timer_eoi(void) { outb(0x20, 0x20); }

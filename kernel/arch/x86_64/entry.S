@@ -5,7 +5,7 @@
 _start:
     cli
     cld
-    andq $-16, %rsp
+    leaq boot_stack_top(%rip), %rsp
     call kernel_main
 .global halt_forever
 .type halt_forever, @function
@@ -14,3 +14,9 @@ halt_forever:
 1:  hlt
     jmp 1b
 .section .note.GNU-stack,"",@progbits
+
+.section .bss
+.balign 4096
+    .skip 65536
+.global boot_stack_top
+boot_stack_top:

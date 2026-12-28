@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Four-level paging. Preserve Limine's high half, but only edit our own
+//! initially empty PML4 slot. All new mappings are supervisor RW, NX, 4 KiB.
+use super::{frames::Frames, PAGE};
+use crate::hal;
+use core::ptr;
+
+const PRESENT: usize = 1;
+const WRITE: usize = 2;
+const NX: usize = 1 << 63;
+const PHYS: usize = 0x000f_ffff_ffff_f000;
+const SLOT: usize = 1 << 39;
+
+pub(super) struct Space {
+    root: usize,
+    pub base: usize,
+    pub frames: Frames,
+}
+
+impl Space {
+    pub unsafe fn install(mut frames: Frames) -> Self {
+        // SAFETY: single CPU at CPL0, interrupts masked, upper half stack and image.
+        assert!(
+            unsafe { hal::paging_prepare() },
+            "four-level paging and NX required"
+        );
+        let old = unsafe { hal::active_root() };
+        let root = frames.take().expect("no PML4 frame");
+        let dest = (frames.offset + root) as *mut usize;
+        let src = (frames.offset + old) as *const usize;
+        // SAFETY: Limine's page tables live in non-usable bootloader RAM.
+        // Leave the lower half unmapped, including the null page.
+        unsafe { ptr::copy_nonoverlapping(src.add(256), dest.add(256), 256) };
+        let slot = (384..511)
+            .find(|&i| unsafe { dest.add(i).read() } == 0)
+            .expect("no free kernel PML4 slot");
+        let base = 0xffff_0000_0000_0000 | (slot << 39);
+        unsafe { hal::activate_root(root) };
+        assert_eq!(unsafe { hal::active_root() }, root);
+        Self { root, base, frames }
+    }
+
+    // Only the private slot is reachable via these operations, so child
+    // entries are always ordinary page tables, never huge pages.
+    fn entry(&self, table: usize, address: usize, level: usize) -> *mut usize {
+        assert!(address.wrapping_sub(self.base) < SLOT);
+        let index = (address >> (12 + 9 * level)) & 511;
+        (self.frames.offset + table + index * 8) as *mut usize
+    }
+
+    pub fn translate(&self, address: usize) -> Option<usize> {
+        let mut table = self.root;
+        for level in (0..4).rev() {
+            // SAFETY: only the root or a present child is walked.
+            let e = unsafe { self.entry(table, address, level).read_volatile() };
+            if e & PRESENT == 0 {
+                return None;
+            }
+            table = e & PHYS;
+        }
+        Some(table + address % PAGE)
+    }
+
+    pub fn map(&mut self, address: usize) -> bool {
+        assert_eq!(address % PAGE, 0);
+        let mut table = self.root;
+        for level in (0..4).rev() {
+            let entry = self.entry(table, address, level);
+            // SAFETY: private slot. Local interrupts are masked throughout edits.
+            let e = unsafe { entry.read_volatile() };
+            if e & PRESENT != 0 {
+                if level == 0 {
+                    return false;
+                }
+                table = e & PHYS;
+                continue;
+            }
+            // Need exactly one frame for every remaining level and the leaf.
+            if self.frames.count <= level {
+                return false;
+            }
+            table = self.frames.take().expect("free frame count mismatch");
+            unsafe { entry.write_volatile(table | PRESENT | WRITE | NX) };
+        }
+        unsafe { hal::invalidate_page(address) };
+        true
+    }
+
+    /// SAFETY: no pointer to the unmapped page may be used afterwards.
+    pub unsafe fn unmap(&mut self, address: usize) -> bool {
+        assert_eq!(address % PAGE, 0);
+        let mut path = [ptr::null_mut(); 4];
+        let mut table = self.root;
+        for level in (0..4).rev() {
+            let entry = self.entry(table, address, level);
+            let e = unsafe { entry.read_volatile() };
+            if e & PRESENT == 0 {
+                return false;
+            }
+            path[level] = entry;
+            table = e & PHYS;
+        }
+        // Unlink empty tables bottom-up. Invalidate before any frame is reused.
+        for (level, entry) in path.into_iter().enumerate() {
+            let physical = unsafe { entry.read_volatile() } & PHYS;
+            if level != 0 {
+                let page = (self.frames.offset + physical) as *const usize;
+                if (0..512).any(|i| unsafe { page.add(i).read_volatile() } & PRESENT != 0) {
+                    break;
+                }
+            }
+            unsafe {
+                entry.write_volatile(0);
+                hal::invalidate_page(address);
+                self.frames.release(physical);
+            }
+        }
+        true
+    }
+
+    pub fn map_range(&mut self, start: usize, pages: usize) -> bool {
+        for i in 0..pages {
+            if !self.map(start + i * PAGE) {
+                for j in 0..i {
+                    // SAFETY: the failed allocation was never published.
+                    unsafe { self.unmap(start + j * PAGE) };
+                }
+                return false;
+            }
+        }
+        true
+    }
+}

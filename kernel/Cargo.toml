@@ -14,3 +14,5 @@ bench = false
 [features]
 panic-test = []
 tty-echo = []
+divide-test = []
+fault-test = []

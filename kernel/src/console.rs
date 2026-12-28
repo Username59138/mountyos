@@ -58,19 +58,25 @@ impl Write for Output {
 }
 
 pub fn print(args: fmt::Arguments<'_>) {
-    let _ = Output.write_fmt(args);
+    hal::without_irqs(|| {
+        let _ = Output.write_fmt(args);
+    });
 }
 
 pub fn ok() {
-    let _ = Serial.write_str("[ok] ");
-    with_tty(|slot| {
-        if let Some(tty) = slot {
-            tty.status("[ok] ", false);
-        }
+    hal::without_irqs(|| {
+        let _ = Serial.write_str("[ok] ");
+        with_tty(|slot| {
+            if let Some(tty) = slot {
+                tty.status("[ok] ", false);
+            }
+        });
     });
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
+    // SAFETY: the fatal path never resumes or schedules another thread.
+    unsafe { hal::irq_save() };
     static PANICKING: AtomicBool = AtomicBool::new(false);
     if PANICKING.swap(true, Ordering::Relaxed) {
         let _ = Serial.write_str("MOUNTY_DOUBLE_PANIC\n");

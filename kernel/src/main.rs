@@ -3,11 +3,17 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 #[macro_use]
 mod console;
 mod display;
 mod font;
 mod hal;
+mod interrupts;
+mod mm;
+mod sched;
+mod sync;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -31,6 +37,16 @@ pub extern "C" fn kernel_main() -> ! {
     }
     console::ok();
     println!("tty0 ready");
+    interrupts::init();
+    console::ok();
+    println!("GDT / TSS / IDT - INT3 returned");
+    #[cfg(feature = "divide-test")]
+    // SAFETY: isolated diagnostic image with a live exception handler.
+    unsafe {
+        hal::test_divide();
+    }
+    mm::init();
+    sched::init();
     println!();
     if cfg!(feature = "panic-test") {
         panic!("intentional boot test");
@@ -39,7 +55,7 @@ pub extern "C" fn kernel_main() -> ! {
     #[cfg(feature = "tty-echo")]
     console::echo();
     #[cfg(not(feature = "tty-echo"))]
-    hal::halt()
+    sched::idle()
 }
 
 #[panic_handler]

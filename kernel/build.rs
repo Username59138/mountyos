@@ -10,7 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=arch/x86_64");
     println!("cargo:rerun-if-changed=../build/limine/limine.h");
     println!("cargo:rerun-if-env-changed=CC");
-    for name in ["entry.S", "hal.c"] {
+    for name in ["entry.S", "interrupts.S", "cpu.c", "hal.c"] {
         let obj = out.join(format!("{name}.o"));
         let status = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
             .args([

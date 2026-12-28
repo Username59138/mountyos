@@ -30,6 +30,8 @@ jobs:
         run: make test-tty
       - name: Exercise the panic handler
         run: make test-panic
+      - name: Check divide error and page fault diagnostics
+        run: make test-exceptions
       - uses: actions/upload-artifact@v4
         with:
           name: mountyos-x86_64

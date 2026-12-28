@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-CPU boot only. No interrupts or concurrent framebuffer access yet.
+//! Bootstrap CPU hardware access. Mask IRQs around shared peripheral state.
 use core::fmt;
 
 extern "C" {
@@ -64,4 +64,34 @@ pub fn scroll(top: u32, end: u32, rows: u32, bg: u32) {
 pub fn read_byte() -> Option<u8> {
     // SAFETY: Only the diagnostic loop reads the early boot UART.
     u8::try_from(unsafe { serial_read() }).ok()
+}
+
+extern "C" {
+    pub fn tables_init();
+    pub fn irq_save() -> u64;
+    fn irq_restore(flags: u64);
+    pub fn wait_interrupt();
+    pub fn timer_init();
+    pub fn timer_eoi();
+    pub fn thread_exit() -> !;
+    pub fn fault_address() -> usize;
+    pub fn test_breakpoint();
+    #[cfg(feature = "divide-test")]
+    pub fn test_divide();
+    #[cfg(feature = "fault-test")]
+    pub fn test_page_fault(page: usize);
+    pub fn memory_info(offset: *mut usize) -> usize;
+    pub fn usable_region(index: usize, start: *mut usize, length: *mut usize) -> bool;
+    pub fn paging_prepare() -> bool;
+    pub fn active_root() -> usize;
+    pub fn activate_root(physical: usize);
+    pub fn invalidate_page(address: usize);
+}
+
+pub fn without_irqs<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: single CPU, panic=abort. Nested calls preserve the previous IF.
+    let flags = unsafe { irq_save() };
+    let result = f();
+    unsafe { irq_restore(flags) };
+    result
 }
