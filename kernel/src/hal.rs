@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Single-CPU boot only. No interrupts or concurrent framebuffer access yet.
+use core::fmt;
+
+extern "C" {
+    fn boot_supported() -> bool;
+    fn serial_init();
+    fn serial_put(byte: u8);
+    fn screen_init(width: *mut u32, height: *mut u32) -> bool;
+    fn screen_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32);
+    fn halt_forever() -> !;
+}
+
+pub fn init() -> bool {
+    // SAFETY: Limine has transferred control at CPL0 on the boot processor.
+    unsafe {
+        serial_init();
+        boot_supported()
+    }
+}
+
+pub struct Serial;
+
+impl fmt::Write for Serial {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            // SAFETY: COM1 is reserved for early boot and panic diagnostics.
+            unsafe {
+                if byte == b'\n' {
+                    serial_put(b'\r');
+                }
+                serial_put(byte);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn screen_size() -> Option<(u32, u32)> {
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: Both out pointers are valid and disjoint for this call.
+    unsafe { screen_init(&mut width, &mut height) }.then_some((width, height))
+}
+
+pub fn rect(x: u32, y: u32, width: u32, height: u32, rgb: u32) {
+    // SAFETY: The HAL checks initialization and clips to the mapped display.
+    unsafe { screen_rect(x, y, width, height, rgb) }
+}
+
+pub fn halt() -> ! {
+    // SAFETY: No interrupts or scheduling are needed after this point.
+    unsafe { halt_forever() }
+}

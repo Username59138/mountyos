@@ -1,0 +1,10 @@
+MountyOS licensing
+
+The kernel, system programs, build tools, tests and documentation are
+licensed under GPL-3.0-only. See LICENSES/GPL-3.0-only.txt.
+
+The shared ABI (abi/) and MountyOS libraries (userspace/libs/) are
+licensed under MIT. See LICENSES/MIT.txt.
+
+Third-party components retain their own licenses. The boot image includes
+Limine, fetched separately by the build. Its license is included in the ISO.

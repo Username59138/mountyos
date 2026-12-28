@@ -1,0 +1,30 @@
+name: Boot
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and emulation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential xorriso qemu-system-x86 ovmf
+      - name: Check formatting and boot with SeaBIOS
+        run: |
+          cargo fmt --all -- --check
+          make test
+      - name: Boot with UEFI
+        run: python3 tests/boot.py build/mountyos.iso --uefi /usr/share/OVMF/OVMF_CODE_4M.fd
+      - name: Exercise the panic handler
+        run: make test-panic
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mountyos-x86_64
+          path: build/mountyos.iso
+          if-no-files-found: error

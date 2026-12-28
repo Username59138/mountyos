@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include <limine.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#define REQUEST(section_name) __attribute__((used, section(section_name)))
+REQUEST(".limine_requests_start") static volatile LIMINE_REQUESTS_START_MARKER
+REQUEST(".limine_requests") static volatile LIMINE_BASE_REVISION(3)
+REQUEST(".limine_requests") static volatile struct limine_framebuffer_request screen = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST,
+    .revision = 0,
+    .response = NULL
+};
+REQUEST(".limine_requests_end") static volatile LIMINE_REQUESTS_END_MARKER
+
+bool boot_supported(void) {
+    return LIMINE_BASE_REVISION_SUPPORTED;
+}
+
+enum { COM1 = 0x3f8 };
+
+static inline void outb(uint16_t port, uint8_t value) {
+    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint8_t inb(uint16_t port) {
+    uint8_t value;
+    __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+void serial_init(void) {
+    outb(COM1 + 1, 0);
+    outb(COM1 + 3, 0x80);
+    outb(COM1, 1);          /* 115200 baud */
+    outb(COM1 + 1, 0);
+    outb(COM1 + 3, 3);      /* 8N1 */
+    outb(COM1 + 2, 0xc7);
+    outb(COM1 + 4, 3);
+}
+
+void serial_put(uint8_t byte) {
+    /* A missing UART must not prevent framebuffer output. */
+    for (unsigned i = 0; i < 65536; ++i) {
+        uint8_t status = inb(COM1 + 5);
+        if (status == 0xff) return;
+        if (status & 0x20) {
+            outb(COM1, byte);
+            return;
+        }
+    }
+}
+
+/* Keep the bootloader's pitch and RGB layout inside the HAL. */
+static struct limine_framebuffer *fb;
+
+bool screen_init(uint32_t *width, uint32_t *height) {
+    struct limine_framebuffer_response *response = screen.response;
+    if (!response || !response->framebuffer_count || !response->framebuffers)
+        return false;
+    struct limine_framebuffer *f = response->framebuffers[0];
+    if (!f || !f->address || f->memory_model != LIMINE_FRAMEBUFFER_RGB ||
+        f->bpp != 32 || (uintptr_t)f->address % 4 || f->pitch % 4 ||
+        f->width < 128 || f->width > 16384 || f->height < 80 || f->height > 16384 ||
+        f->pitch < 4 * f->width || f->pitch > (UINTPTR_MAX - (uintptr_t)f->address) / f->height ||
+        f->red_mask_size != 8 || f->green_mask_size != 8 || f->blue_mask_size != 8 ||
+        f->red_mask_shift > 24 || f->green_mask_shift > 24 || f->blue_mask_shift > 24)
+        return false;
+    fb = f;
+    *width = f->width;
+    *height = f->height;
+    return true;
+}
+
+void screen_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    if (!fb || x >= fb->width || y >= fb->height) return;
+    if (w > fb->width - x) w = fb->width - x;
+    if (h > fb->height - y) h = fb->height - y;
+    uint32_t pixel = ((rgb >> 16 & 255) << fb->red_mask_shift)
+                   | ((rgb >> 8 & 255) << fb->green_mask_shift)
+                   | ((rgb & 255) << fb->blue_mask_shift);
+    for (uint32_t i = 0; i < h; ++i) {
+        volatile uint32_t *row = (volatile uint32_t *)
+            ((uint8_t *)fb->address + (y + i) * fb->pitch);
+        for (uint32_t j = 0; j < w; ++j) row[x + j] = pixel;
+    }
+}

@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-3.0-only
+SHELL := /bin/sh
+.DEFAULT_GOAL := image
+TARGET := x86_64-unknown-none
+ELF := target/$(TARGET)/release/mounty-kernel
+# Limine v8.7.0 binary distribution, including its matching protocol header.
+LIMINE_REV := aad3edd370955449717a334f0289dee10e2c5f01
+LIMINE_SHA := 9c23ca261778cbe015041c02220ce26f45e05f38fe3e0c9913be71961f9023e5
+LIMINE := build/limine
+ARCHIVE := build/limine-$(LIMINE_REV).tar.gz
+ISO := build/mountyos.iso
+ROOT := build/iso-root
+QEMU ?= qemu-system-x86_64
+
+.PHONY: kernel image run test test-panic clean
+
+$(ARCHIVE):
+	mkdir -p build
+	curl -fLsS --retry 3 https://codeload.github.com/limine-bootloader/limine/tar.gz/$(LIMINE_REV) -o $@.tmp
+	echo "$(LIMINE_SHA)  $@.tmp" | sha256sum -c -
+	mv $@.tmp $@
+
+$(LIMINE)/.ready: $(ARCHIVE)
+	mkdir -p $(LIMINE)
+	tar -xzf $< --strip-components=1 -C $(LIMINE)
+	$(MAKE) -C $(LIMINE)
+	touch $@
+
+kernel: $(LIMINE)/.ready
+	cargo build --locked --release --workspace --target $(TARGET) $(FEATURES)
+
+image: kernel
+	mkdir -p $(ROOT)/boot/limine $(ROOT)/EFI/BOOT
+	cp $(ELF) $(ROOT)/boot/
+	cp boot/limine.conf $(LIMINE)/limine-bios.sys $(LIMINE)/limine-bios-cd.bin $(LIMINE)/limine-uefi-cd.bin $(ROOT)/boot/limine/
+	cp $(LIMINE)/BOOTX64.EFI $(ROOT)/EFI/BOOT/
+	cp $(LIMINE)/LICENSE $(ROOT)/boot/limine/
+	xorriso -as mkisofs -quiet -V MOUNTYOS -b boot/limine/limine-bios-cd.bin \
+	    -no-emul-boot -boot-load-size 4 -boot-info-table \
+	    --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part \
+	    --efi-boot-image --protective-msdos-label $(ROOT) -o $(ISO)
+	$(LIMINE)/limine bios-install $(ISO)
+
+run: image
+	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
+
+test: image
+	python3 tests/boot.py $(ISO) --qemu $(QEMU)
+
+test-panic:
+	$(MAKE) image FEATURES="--features panic-test" ISO=build/panic.iso
+	python3 tests/boot.py build/panic.iso --qemu $(QEMU) --panic
+
+clean:
+	rm -rf build target
