@@ -1,72 +1,124 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A small, allocation-free boot screen. Each glyph contains seven 5-bit rows.
-use crate::hal::rect;
+//! Allocation-free framebuffer terminal for early boot and fatal errors.
+use crate::{font, hal};
+use core::fmt::{self, Write};
+use hal::rect;
 
 const INK: u32 = 0x091524;
-const SNOW: u32 = 0xf0f6ff;
+const SNOW: u32 = 0xe7f0fe;
 const MINT: u32 = 0x58e6bf;
+const RED: u32 = 0xff7c83;
 
-fn glyph(byte: u8) -> [u8; 7] {
-    match byte {
-        b'M' => [17, 27, 21, 21, 17, 17, 17],
-        b'O' => [14, 17, 17, 17, 17, 17, 14],
-        b'U' => [17, 17, 17, 17, 17, 17, 14],
-        b'N' => [17, 25, 25, 21, 19, 19, 17],
-        b'T' => [31, 4, 4, 4, 4, 4, 4],
-        b'Y' => [17, 17, 10, 4, 4, 4, 4],
-        b'S' => [15, 16, 16, 14, 1, 1, 30],
-        b'P' => [30, 17, 17, 30, 16, 16, 16],
-        b'A' => [14, 17, 17, 31, 17, 17, 17],
-        b'I' => [14, 4, 4, 4, 4, 4, 14],
-        b'C' => [15, 16, 16, 16, 16, 16, 15],
-        b'0' => [14, 17, 19, 21, 25, 17, 14],
-        b'1' => [4, 12, 4, 4, 4, 4, 14],
-        b'2' => [14, 17, 1, 2, 4, 8, 31],
-        b'3' => [30, 1, 1, 14, 1, 1, 30],
-        b'4' => [2, 6, 10, 18, 31, 2, 2],
-        b'5' => [31, 16, 16, 30, 1, 1, 30],
-        b'6' => [14, 16, 16, 30, 17, 17, 14],
-        b'7' => [31, 1, 2, 4, 8, 8, 8],
-        b'8' => [14, 17, 17, 14, 17, 17, 14],
-        b'9' => [14, 17, 17, 15, 1, 1, 14],
-        b'.' => [0, 0, 0, 0, 0, 0, 4],
-        _ => [0; 7],
-    }
+pub struct Tty {
+    scale: u32,
+    top: u32,
+    cols: u32,
+    rows: u32,
+    col: u32,
+    row: u32,
+    color: u32,
 }
 
-fn label(text: &str, center: u32, top: u32, scale: u32, color: u32) {
-    let width = (text.len() as u32 * 6 - 1) * scale;
-    let left = center.saturating_sub(width / 2);
-    for (i, ch) in text.bytes().enumerate() {
-        for (row, bits) in glyph(ch).into_iter().enumerate() {
+impl Tty {
+    pub fn new(width: u32, height: u32, panic: bool) -> Self {
+        // The HAL guarantees at least 128 x 80.
+        let s = (width / 480).min(height / 260).clamp(1, 4);
+        let top = 40 * s;
+        let color = if panic { RED } else { MINT };
+        rect(0, 0, width, height, INK);
+        rect(0, 0, width, 30 * s, if panic { 0x351b2a } else { 0x102338 });
+        rect(0, 30 * s, width, 1, color);
+        let tty = Self {
+            scale: s,
+            top,
+            cols: (width - 24 * s) / (6 * s),
+            rows: (height - top) / (11 * s),
+            col: 0,
+            row: 0,
+            color: SNOW,
+        };
+        let title = if panic { "KERNEL PANIC" } else { "MountyOS" };
+        let mut left = 12 * s;
+        if width >= 240 * s {
+            // Keep the mountain mark above the scrolling viewport.
+            for i in 0..14 * s {
+                let y = 8 * s + i;
+                if i >= 5 * s {
+                    let r = i - 5 * s;
+                    rect(37 * s - r, y, 2 * r + 1, 1, 0x297ea0);
+                }
+                let snow = i < 4 * s;
+                rect(26 * s - i, y, 2 * i + 1, 1, if snow { SNOW } else { color });
+            }
+            left = 54 * s;
+            for (i, ch) in "tty0".chars().enumerate() {
+                tty.glyph(ch, width - (36 - i as u32 * 6) * s, 12 * s, color);
+            }
+        }
+        for (i, ch) in title.chars().enumerate() {
+            tty.glyph(ch, left + i as u32 * 6 * s, 12 * s, SNOW);
+        }
+        tty
+    }
+
+    fn glyph(&self, ch: char, x: u32, y: u32, color: u32) {
+        let s = self.scale;
+        for (row, bits) in font::glyph(ch).into_iter().enumerate() {
             for col in 0..5 {
                 if bits & (16 >> col) != 0 {
-                    let x = left + (i as u32 * 6 + col) * scale;
-                    rect(x, top + row as u32 * scale, scale, scale, color);
+                    rect(x + col * s, y + row as u32 * s, s, s, color);
                 }
             }
         }
     }
-}
 
-pub fn draw(width: u32, height: u32, version: &str) {
-    rect(0, 0, width, height, INK);
-    let s = (width / 112).min(height / 86).clamp(1, 7);
-    let (x, y) = (width / 2, height / 2);
-    // Two peaks, with the smaller one behind the main ridge.
-    for i in 0..15 * s {
-        if i >= 5 * s {
-            let r = i - 5 * s;
-            rect(x + 7 * s - r, y - 21 * s + i, r * 2 + 1, 1, 0x297ea0);
+    fn newline(&mut self) {
+        self.col = 0;
+        if self.row + 1 < self.rows {
+            self.row += 1;
+        } else {
+            let line = 11 * self.scale;
+            hal::scroll(self.top, self.top + self.rows * line, line, INK);
         }
-        let color = if i < 5 * s { SNOW } else { MINT };
-        rect(x - 4 * s - i, y - 21 * s + i, 2 * i + 1, 1, color);
     }
-    label("MOUNTYOS", x, y, s, SNOW);
-    label(version, x, y + 12 * s, (s + 1) / 2, MINT);
+
+    fn put(&mut self, ch: char) {
+        // Delay wrapping until another glyph arrives, so a full line plus
+        // newline advances just once.
+        if self.col == self.cols {
+            self.newline();
+        }
+        let s = self.scale;
+        let x = (12 + 6 * self.col) * s;
+        let y = self.top + 11 * self.row * s;
+        rect(x, y, 6 * s, 11 * s, INK);
+        self.glyph(ch, x, y, self.color);
+        self.col += 1;
+    }
+
+    pub fn status(&mut self, text: &str, failure: bool) {
+        self.color = if failure { RED } else { MINT };
+        let _ = self.write_str(text);
+        self.color = SNOW;
+    }
 }
 
-pub fn panic_banner() {
-    rect(0, 0, u32::MAX, 40, 0xad2940);
-    label("PANIC", 60, 10, 3, SNOW);
+impl Write for Tty {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for ch in text.chars() {
+            match ch {
+                '\n' => self.newline(),
+                '\r' => self.col = 0,
+                '\t' => {
+                    for _ in 0..(4 - self.col % 4) {
+                        self.put(' ');
+                    }
+                }
+                '\x08' if self.col > 0 => self.col -= 1,
+                c if c.is_control() => (),
+                c => self.put(c),
+            }
+        }
+        Ok(())
+    }
 }

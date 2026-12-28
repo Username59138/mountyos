@@ -13,3 +13,4 @@ bench = false
 
 [features]
 panic-test = []
+tty-echo = []

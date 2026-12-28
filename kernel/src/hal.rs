@@ -8,6 +8,9 @@ extern "C" {
     fn serial_put(byte: u8);
     fn screen_init(width: *mut u32, height: *mut u32) -> bool;
     fn screen_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32);
+    fn screen_scroll(top: u32, end: u32, rows: u32, bg: u32);
+    #[cfg(feature = "tty-echo")]
+    fn serial_read() -> i32;
     fn halt_forever() -> !;
 }
 
@@ -50,4 +53,15 @@ pub fn rect(x: u32, y: u32, width: u32, height: u32, rgb: u32) {
 pub fn halt() -> ! {
     // SAFETY: No interrupts or scheduling are needed after this point.
     unsafe { halt_forever() }
+}
+
+pub fn scroll(top: u32, end: u32, rows: u32, bg: u32) {
+    // SAFETY: The HAL checks both bounds against the active framebuffer.
+    unsafe { screen_scroll(top, end, rows, bg) }
+}
+
+#[cfg(feature = "tty-echo")]
+pub fn read_byte() -> Option<u8> {
+    // SAFETY: Only the diagnostic loop reads the early boot UART.
+    u8::try_from(unsafe { serial_read() }).ok()
 }

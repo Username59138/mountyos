@@ -45,11 +45,25 @@ run: image
 	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
 
 test: image
+	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
+	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
+	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only
 
 test-panic:
 	$(MAKE) image FEATURES="--features panic-test" ISO=build/panic.iso
 	python3 tests/boot.py build/panic.iso --qemu $(QEMU) --panic
+	python3 tests/boot.py build/panic.iso --qemu $(QEMU) --panic --serial-only
 
 clean:
 	rm -rf build target
+
+.PHONY: tty tty-image test-tty
+tty-image:
+	$(MAKE) image FEATURES="--features tty-echo" ISO=build/tty.iso
+
+tty: tty-image
+	$(QEMU) -m 256M -cdrom build/tty.iso -boot d -display none -monitor none -serial stdio -nic none -no-reboot
+
+test-tty: tty-image
+	python3 tests/boot.py build/tty.iso --qemu $(QEMU) --echo

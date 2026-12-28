@@ -2,10 +2,9 @@
 
 A small, Plan 9-inspired operating system built around namespaces and capabilities.
 
-**0.0.1 · First boot** — Limine loads a freestanding x86-64 kernel. It writes
-diagnostics to COM1, draws the screen below on a supported 32-bit RGB framebuffer,
-and halts. The static screen is the expected final state. Memory management,
-processes, VFS and userspace are still design work.
+**0.0.1 · Early console** — Limine loads a freestanding x86-64 kernel.
+The kernel prints its boot log to the framebuffer and COM1, then halts.
+Memory management, processes, VFS and userspace are still design work.
 
 ![MountyOS 0.0.1 booting in QEMU](docs/boot.png)
 
@@ -25,20 +24,42 @@ Rustup reads `rust-toolchain.toml` and installs Rust 1.88.0 with the
 distribution, verifies its SHA-256 digest and builds the host utility.
 The first build needs internet access. The image is `build/mountyos.iso`.
 
+## Early TTY
+
+Kernel code can use `print!` and `println!` with Rust formatting. They write to
+COM1 and, when available, a 32-bit RGB framebuffer. The screen supports printable
+ASCII, line wrapping, scrolling, tabs, carriage return and backspace. The serial
+output retains UTF-8. Output continues over COM1 without a graphics adapter.
+
+Run `make tty` to build `build/tty.iso` and start an interactive serial echo
+test in your host terminal. Type text to see it echoed. Ctrl-D halts the guest
+and Ctrl-C exits QEMU. This diagnostic image polls COM1. The default ISO
+halts after printing `MOUNTY_BOOT_OK` to avoid busy waiting. Keyboard drivers,
+a userspace TTY service and a shell are future work.
+
+### Kernel panic
+
+A Rust panic reports the reason and source location, then halts. The panic
+path bypasses the normal terminal lock. A second panic falls back to a
+fixed serial message. The test image intentionally triggers the screen below.
+
+![Panic diagnostics in QEMU](docs/panic.png)
+
 ## Verify
 
 ```sh
 cargo fmt --all -- --check
 make test
 python3 tests/boot.py build/mountyos.iso --uefi /usr/share/OVMF/OVMF_CODE_4M.fd
+make test-tty
 make test-panic
 ```
 
 Tests use QEMU software emulation and Python 3.11 or later. Each run has
 a 30-second boot deadline. Adjust the OVMF path for your distribution.
-Normal boots must report the version, framebuffer dimensions and
-`MOUNTY_BOOT_OK`. The panic test builds a separate `build/panic.iso` and
-requires an intentional panic instead. Use `make clean` to remove build outputs.
+The suite exercises the text renderer on the host. QEMU checks normal and
+panic boots with and without VGA, plus a serial input round trip. The panic
+test builds a separate `build/panic.iso`. Use `make clean` to remove build outputs.
 
 ## Design
 

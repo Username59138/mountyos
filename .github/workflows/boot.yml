@@ -21,6 +21,8 @@ jobs:
           make test
       - name: Boot with UEFI
         run: python3 tests/boot.py build/mountyos.iso --uefi /usr/share/OVMF/OVMF_CODE_4M.fd
+      - name: Check serial input and echo
+        run: make test-tty
       - name: Exercise the panic handler
         run: make test-panic
       - uses: actions/upload-artifact@v4

@@ -55,6 +55,7 @@ void serial_put(uint8_t byte) {
 static struct limine_framebuffer *fb;
 
 bool screen_init(uint32_t *width, uint32_t *height) {
+    if (!boot_supported()) return false;
     struct limine_framebuffer_response *response = screen.response;
     if (!response || !response->framebuffer_count || !response->framebuffers)
         return false;
@@ -84,4 +85,24 @@ void screen_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
             ((uint8_t *)fb->address + (y + i) * fb->pitch);
         for (uint32_t j = 0; j < w; ++j) row[x + j] = pixel;
     }
+}
+
+/* Move the text viewport up, preserving the header and any line padding. */
+void screen_scroll(uint32_t top, uint32_t end, uint32_t rows, uint32_t bg) {
+    if (!fb || top >= end || end > fb->height || !rows || rows > end - top)
+        return;
+    volatile uint8_t *base = fb->address;
+    for (uint32_t y = top; y < end - rows; ++y) {
+        volatile uint32_t *dst = (volatile uint32_t *)(base + y * fb->pitch);
+        volatile uint32_t *src = (volatile uint32_t *)(base + (y + rows) * fb->pitch);
+        for (uint32_t x = 0; x < fb->width; ++x) dst[x] = src[x];
+    }
+    screen_rect(0, end - rows, fb->width, rows, bg);
+}
+
+int serial_read(void) {
+    uint8_t status = inb(COM1 + 5);
+    if (status != 0xff && (status & 1)) return inb(COM1);
+    __asm__ volatile ("pause");
+    return -1;
 }

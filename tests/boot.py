@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Boot an ISO under TCG and require the expected serial transcript."""
+"""Boot under TCG and check serial output, including optional COM1 input."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -12,30 +12,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
-    parser.add_argument("--panic", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--panic", action="store_true")
+    modes.add_argument("--echo", action="store_true")
+    parser.add_argument("--serial-only", action="store_true")
     parser.add_argument("--uefi", type=Path, help="OVMF code firmware file")
     args = parser.parse_args()
     version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
-    expected = "intentional boot test" if args.panic else "MOUNTY_BOOT_OK"
+    expected = "MOUNTY_PANIC_HALTED" if args.panic else "MOUNTY_BOOT_OK"
     forbidden = "MOUNTY_BOOT_OK" if args.panic else "MOUNTY_PANIC"
+    if args.echo:
+        expected = "End of input. CPU halted."
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "serial.log"
-        log.touch()
         cmd = [
             args.qemu, "-accel", "tcg", "-m", "256M", "-boot", "d",
             "-cdrom", str(args.iso), "-display", "none", "-nic", "none",
-            "-no-reboot", "-serial", f"file:{log}",
+            "-no-reboot", "-serial", "stdio", "-monitor", "none",
         ]
+        if args.serial_only:
+            cmd += ["-vga", "none"]
         if args.uefi:
             cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={args.uefi}"]
-        with subprocess.Popen(cmd) as vm:
+        with log.open("wb") as out, subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=out
+        ) as vm:
             try:
+                sent = False
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     data = log.read_text(errors="replace")
                     if expected in data or forbidden in data or vm.poll() is not None:
                         break
-                    time.sleep(0.1)
+                    if args.echo and not sent and "Press Ctrl-D to halt." in data:
+                        vm.stdin.write(b"tty\t0\r\nHello!\x7f?\r\x04")
+                        vm.stdin.flush()
+                        sent = True
+                    time.sleep(0.05)
             finally:
                 vm.terminate()
                 try:
@@ -43,9 +56,12 @@ def main():
                 except subprocess.TimeoutExpired:
                     vm.kill()
     print(data)
-    markers = [f"MountyOS {version} / x86_64", "[ok] framebuffer ", expected]
+    video = "[skip] no supported framebuffer" if args.serial_only else "[ok] framebuffer "
+    markers = [f"MountyOS {version} / x86_64", video, "[ok] tty0 ready", expected]
     if args.panic:
-        markers.append("MOUNTY_PANIC")
+        markers.extend(["MOUNTY_PANIC: panicked at kernel/src/main.rs:", "intentional boot test"])
+    if args.echo:
+        markers.extend(["MOUNTY_BOOT_OK", "tty\t0\nHello!\x08 \x08?\n"])
     if forbidden in data or not all(message in data for message in markers):
         raise SystemExit("Boot test failed: unexpected or incomplete serial output")
 

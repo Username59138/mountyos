@@ -3,42 +3,46 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[macro_use]
+mod console;
 mod display;
+mod font;
 mod hal;
-
-use core::fmt::Write;
-use core::panic::PanicInfo;
-use hal::Serial;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[no_mangle]
 pub extern "C" fn kernel_main() -> ! {
-    let supported = hal::init();
-    let _ = writeln!(Serial, "MountyOS {VERSION} / x86_64");
-    if !supported {
+    if !hal::init() {
         panic!("unsupported Limine base revision");
     }
-    match hal::screen_size() {
-        Some((width, height)) => {
-            display::draw(width, height, VERSION);
-            let _ = writeln!(Serial, "[ok] framebuffer {width}x{height}");
-        }
-        None => {
-            let _ = writeln!(Serial, "[skip] no supported framebuffer");
-        }
+    let screen = console::init();
+    println!("MountyOS {VERSION} / x86_64");
+    println!();
+    console::ok();
+    println!("Limine base revision 3 supported");
+    console::ok();
+    println!("COM1 at 115200 baud");
+    if let Some((width, height)) = screen {
+        console::ok();
+        println!("framebuffer {width}x{height} / RGB 32 bpp");
+    } else {
+        println!("[skip] no supported framebuffer");
     }
+    console::ok();
+    println!("tty0 ready");
+    println!();
     if cfg!(feature = "panic-test") {
         panic!("intentional boot test");
     }
-    let _ = writeln!(Serial, "MOUNTY_BOOT_OK");
+    println!("MOUNTY_BOOT_OK");
+    #[cfg(feature = "tty-echo")]
+    console::echo();
+    #[cfg(not(feature = "tty-echo"))]
     hal::halt()
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    let _ = writeln!(Serial, "MOUNTY_PANIC: {info}");
-    // If display initialization failed, the HAL ignores these writes.
-    display::panic_banner();
-    hal::halt()
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    console::panic(info)
 }
