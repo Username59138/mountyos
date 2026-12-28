@@ -38,25 +38,13 @@ impl Tty {
             color: SNOW,
         };
         let title = if panic { "KERNEL PANIC" } else { "MountyOS" };
-        let mut left = 12 * s;
+        for (i, ch) in title.chars().enumerate() {
+            tty.glyph(ch, (12 + 6 * i as u32) * s, 12 * s, SNOW);
+        }
         if width >= 240 * s {
-            // Keep the mountain mark above the scrolling viewport.
-            for i in 0..14 * s {
-                let y = 8 * s + i;
-                if i >= 5 * s {
-                    let r = i - 5 * s;
-                    rect(37 * s - r, y, 2 * r + 1, 1, 0x297ea0);
-                }
-                let snow = i < 4 * s;
-                rect(26 * s - i, y, 2 * i + 1, 1, if snow { SNOW } else { color });
-            }
-            left = 54 * s;
             for (i, ch) in "tty0".chars().enumerate() {
                 tty.glyph(ch, width - (36 - i as u32 * 6) * s, 12 * s, color);
             }
-        }
-        for (i, ch) in title.chars().enumerate() {
-            tty.glyph(ch, left + i as u32 * 6 * s, 12 * s, SNOW);
         }
         tty
     }
