@@ -10,14 +10,31 @@ Memory management, processes, VFS and userspace are still design work.
 
 ## Build and run
 
-On x86-64 Linux, install [rustup](https://rustup.rs/) and the host tools.
-For Debian 13 or Ubuntu 24.04, run the following from the repository root.
+Install [rustup](https://rustup.rs/) and run the commands for your host
+from the repository root. Both BSD make and GNU Make use the same Makefile.
+
+### Debian 13 or Ubuntu 24.04 (x86-64)
 
 ```sh
 sudo apt-get install build-essential curl ca-certificates xorriso qemu-system-x86 python3 ovmf
 make image
 make run
 ```
+
+### FreeBSD (amd64)
+
+Use the system `make`, `tar` and `cc`. Install the additional build tools
+as root with `pkg install curl xorriso`. Make sure the Rustup versions of
+`cargo` and `rustc` are on your PATH, then run as your regular user.
+
+```sh
+make image
+```
+
+QEMU is optional for building the ISO. To boot it locally, install the
+`qemu` package and run `make run`. CI checks BSD make and bsdtar on Linux.
+
+### Build output
 
 Rustup reads `rust-toolchain.toml` and installs Rust 1.88.0 with the
 `x86_64-unknown-none` target. Make downloads the Limine v8.7.0 binary

@@ -14,7 +14,12 @@ jobs:
       - name: Install build and emulation tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential xorriso qemu-system-x86 ovmf
+          sudo apt-get install -y --no-install-recommends build-essential xorriso qemu-system-x86 ovmf bmake libarchive-tools
+      - name: Build from scratch with BSD make and bsdtar on Linux
+        run: |
+          CC=clang bmake TAR=bsdtar image
+          python3 tests/boot.py build/mountyos.iso
+          rm -rf build/limine
       - name: Check formatting and boot with SeaBIOS
         run: |
           cargo fmt --all -- --check

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
 SHELL := /bin/sh
-.DEFAULT_GOAL := image
 TARGET := x86_64-unknown-none
 ELF := target/$(TARGET)/release/mounty-kernel
 # Limine v8.7.0 binary distribution, including its matching protocol header.
@@ -11,8 +10,10 @@ ARCHIVE := build/limine-$(LIMINE_REV).tar.gz
 ISO := build/mountyos.iso
 ROOT := build/iso-root
 QEMU ?= qemu-system-x86_64
+TAR ?= tar
 
-.PHONY: kernel image run test test-panic clean
+.PHONY: all kernel image run test test-panic clean
+all: image
 
 $(ARCHIVE):
 	mkdir -p build
@@ -22,7 +23,7 @@ $(ARCHIVE):
 
 $(LIMINE)/.ready: $(ARCHIVE)
 	mkdir -p $(LIMINE)
-	tar -xzf $< --strip-components=1 -C $(LIMINE)
+	$(TAR) -xzf $(ARCHIVE) --strip-components=1 -C $(LIMINE)
 	$(MAKE) -C $(LIMINE)
 	touch $@
 
