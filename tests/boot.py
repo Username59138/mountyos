@@ -83,6 +83,10 @@ def main():
             "[ok] Heap: 1024 KiB, allocation and free verified",
             "[ok] PIC / PIT: IRQ0 at 100 Hz",
             "[ok] Scheduler: 2 threads preempted, stacks reclaimed",
+            "[ok] VFS: RAM files, directories and handles",
+            "[ok] Namespaces: delegation, CoW and revocation verified",
+            "[ok] /ns: new, clone, ctl and handle lifetime verified",
+            "[ok] VFS test allocations released",
         ])
     if args.panic:
         markers.extend(["MOUNTY_PANIC: panicked at kernel/src/main.rs:", "intentional boot test"])

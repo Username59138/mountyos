@@ -16,3 +16,6 @@ panic-test = []
 tty-echo = []
 divide-test = []
 fault-test = []
+
+[dependencies]
+mounty-abi = { path = "../abi" }

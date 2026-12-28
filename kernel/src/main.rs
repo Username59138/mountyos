@@ -14,6 +14,7 @@ mod interrupts;
 mod mm;
 mod sched;
 mod sync;
+mod vfs;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -47,6 +48,7 @@ pub extern "C" fn kernel_main() -> ! {
     }
     mm::init();
     sched::init();
+    let _bootstrap_ns = vfs::init();
     println!();
     if cfg!(feature = "panic-test") {
         panic!("intentional boot test");

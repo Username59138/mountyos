@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! A mount points to a specific earlier grant, never back into a mutable
+//! namespace table. This keeps alias chains acyclic even for self-mounts.
+use super::{
+    ram::{Layer, Node},
+    Error, Kind, Mode, Result, MAX_COMPONENTS, MAX_PATH,
+};
+use alloc::{rc::Rc, string::String, vec::Vec};
+use core::cell::{Cell, RefCell};
+
+const MAX_DEPTH: usize = 16;
+
+struct Source {
+    grant: Rc<Mount>,
+    path: String,
+    id: Rc<()>,
+}
+
+pub(super) struct Mount {
+    pub control: bool,
+    source: Option<Source>,
+    mode: Cell<Option<Mode>>,
+    live: Cell<bool>,
+    layer: RefCell<Layer>,
+}
+
+pub(super) struct Lookup {
+    pub node: Option<Node>,
+    pub mode: Mode,
+    writer: Rc<Mount>,
+    path: String,
+}
+
+impl Lookup {
+    pub fn writable(&self) -> Result<()> {
+        if self.mode == Mode::Read {
+            Err(Error::Access)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set(&self, node: Option<Node>) -> Result<()> {
+        self.writable()?;
+        let mut layer = self.writer.layer.borrow_mut();
+        if self.writer.source.is_none() && node.is_none() {
+            layer.unlink(&self.path);
+        } else {
+            layer.set(&self.path, node, false);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        self.writable()?;
+        // A mask in a derived namespace may hide a non-empty source.
+        // Check the actual write destination as well as the caller's view.
+        if self
+            .node
+            .as_ref()
+            .is_some_and(|node| node.kind() == Kind::Dir)
+        {
+            let mut names = Vec::new();
+            self.writer.lookup(&self.path, Some(&mut names))?;
+            let mut child = self.path.clone();
+            for name in names {
+                child.truncate(self.path.len());
+                child.push('/');
+                child.push_str(&name);
+                if self.writer.lookup(&child, None)?.node.is_some() {
+                    return Err(Error::NotEmpty);
+                }
+            }
+        }
+        self.set(None)
+    }
+
+    pub fn write(&self, pos: usize, buf: &[u8]) -> Result<()> {
+        self.writable()?;
+        let node = self.node.as_ref().ok_or(Error::NotFound)?;
+        if node.kind() == Kind::Dir {
+            return Err(Error::IsDir);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut own = None;
+        self.writer
+            .layer
+            .borrow()
+            .lookup(&self.path, &mut own, &mut None);
+        let copy = own.is_none();
+        let updated = node.write(pos, buf, copy)?;
+        if copy {
+            self.set(Some(updated))?;
+        }
+        Ok(())
+    }
+}
+
+impl Mount {
+    fn new(source: Option<Source>, mode: Option<Mode>, control: bool) -> Rc<Self> {
+        Rc::new(Self {
+            source,
+            control,
+            mode: Cell::new(mode),
+            live: Cell::new(true),
+            layer: RefCell::default(),
+        })
+    }
+
+    pub fn root(control: bool) -> Rc<Self> {
+        let base = Self::new(None, Some(Mode::Write), control);
+        let root = Node::new(Kind::Dir);
+        base.layer.borrow_mut().set("", Some(root.clone()), false);
+        // Keep namespace masks separate from the underlying RAM filesystem.
+        Self::new(
+            Some(Source {
+                grant: base,
+                path: String::new(),
+                id: root.id,
+            }),
+            None,
+            control,
+        )
+    }
+
+    pub fn derive(self: &Rc<Self>, path: &str, mode: Option<Mode>) -> Result<Rc<Self>> {
+        // A byte overlay cannot isolate the effects of control commands.
+        if self.control && (mode == Some(Mode::Ram) || !path.is_empty()) {
+            return Err(Error::Access);
+        }
+        let found = self.lookup(path, None)?;
+        if mode == Some(Mode::Write) {
+            found.writable()?;
+        }
+        let id = found.node.ok_or(Error::NotFound)?.id;
+        let mut depth = 1;
+        let mut cursor = self;
+        while let Some(src) = &cursor.source {
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                return Err(Error::Limit);
+            }
+            cursor = &src.grant;
+        }
+        Ok(Self::new(
+            Some(Source {
+                grant: self.clone(),
+                path: path.into(),
+                id,
+            }),
+            mode,
+            self.control,
+        ))
+    }
+
+    // Installing a mount masks the destination in its old grant. Reject
+    // changes that would immediately invalidate the new source, including
+    // a source arriving through another namespace.
+    pub fn depends_on(&self, outer: &Rc<Self>, path: &str) -> bool {
+        let mut current = self;
+        let mut prefix = String::new();
+        while let Some(src) = &current.source {
+            prefix.insert_str(0, &src.path);
+            if Rc::ptr_eq(&src.grant, outer) {
+                return prefix == path || super::below(&prefix, path);
+            }
+            current = &src.grant;
+        }
+        false
+    }
+
+    pub fn detach(&self) {
+        self.live.set(false);
+    }
+    pub fn mask(&self, path: &str) {
+        self.layer.borrow_mut().set(path, None, true);
+    }
+    pub fn restrict(&self) {
+        self.mode.set(Some(Mode::Read));
+    }
+
+    pub fn lookup(self: &Rc<Self>, path: &str, names: Option<&mut Vec<String>>) -> Result<Lookup> {
+        // Check each delegated root against its original node. An unrelated
+        // new file at the same name must not revive a revoked capability.
+        let mut cursor = self;
+        while let Some(src) = &cursor.source {
+            let node = src
+                .grant
+                .project(&src.path, None)?
+                .node
+                .ok_or(Error::NotFound)?;
+            if !Rc::ptr_eq(&src.id, &node.id) {
+                return Err(Error::NotFound);
+            }
+            cursor = &src.grant;
+        }
+        self.project(path, names)
+    }
+
+    fn project(self: &Rc<Self>, path: &str, mut names: Option<&mut Vec<String>>) -> Result<Lookup> {
+        let mut chain = Vec::new();
+        let mut cursor = self;
+        let mut key = String::from(path);
+        loop {
+            if !cursor.live.get() {
+                return Err(Error::NotFound);
+            }
+            chain.push((cursor, key.len()));
+            let Some(source) = &cursor.source else { break };
+            if key.len() + source.path.len() > MAX_PATH {
+                return Err(Error::Limit);
+            }
+            key.insert_str(0, &source.path);
+            cursor = &source.grant;
+        }
+        if key.matches('/').count() > MAX_COMPONENTS {
+            return Err(Error::Limit);
+        }
+        let mut writer = cursor;
+        let mut write_len = key.len();
+        let mut mode = Mode::Write;
+        let mut node = None;
+        for (grant, len) in chain.into_iter().rev() {
+            let path = &key[key.len() - len..];
+            let masked = grant.layer.borrow().lookup(path, &mut node, &mut names);
+            match grant.mode.get() {
+                Some(Mode::Read) => mode = Mode::Read,
+                Some(Mode::Write) if mode != Mode::Read => mode = Mode::Write,
+                Some(Mode::Ram) => mode = Mode::Ram,
+                _ => {}
+            }
+            if masked || grant.mode.get() == Some(Mode::Ram) {
+                writer = grant;
+                write_len = len;
+            }
+        }
+        Ok(Lookup {
+            node,
+            mode,
+            writer: writer.clone(),
+            path: key[key.len() - write_len..].into(),
+        })
+    }
+}

@@ -4,7 +4,8 @@ A small, Plan 9-inspired operating system built around namespaces and capabiliti
 
 **0.0.1 · Kernel bring-up** — Limine loads a freestanding x86-64 kernel.
 It manages physical and virtual memory and preempts kernel threads on one CPU.
-User processes, VFS, namespaces and userspace services are still design work.
+The in-memory VFS supports mount namespaces, delegation and copy-on-write.
+User processes, system calls and userspace services are still design work.
 
 ![MountyOS 0.0.1 booting in QEMU](docs/boot.png)
 
@@ -21,6 +22,9 @@ User processes, VFS, namespaces and userspace services are still design work.
 - The 8259 PIC delivers PIT ticks at about 100 Hz. IRQ0 is the only enabled
   device interrupt. The round-robin scheduler supports up to eight workers
   with guarded 64 KiB stacks and a separate idle context.
+- The VFS exercises directory listings, file handles, read-only mounts,
+  RAM overlays and revocation. After checking that all temporary allocations
+  have been freed, the kernel creates the bootstrap namespace with `/ns` mounted.
 
 Two test threads each wait for the other to start without yielding. The kernel
 checks their stack contents and verifies that all stack frames were reclaimed
@@ -60,6 +64,39 @@ Rustup reads `rust-toolchain.toml` and installs Rust 1.88.0 with the
 distribution, verifies its SHA-256 digest and builds the host utility.
 The first build needs internet access. The image is `build/mountyos.iso`.
 
+## In-memory VFS
+
+The [VFS](kernel/src/vfs/) runs on a single owner thread. A namespace starts
+with an empty RAM directory. Mounts can delegate a file or a directory as
+read-only, writable or copy-on-write. A RAM overlay copies a file on its first
+write. Removing or masking an entry hides it from lookup and directory listings.
+The kernel keeps the origin of each mount and checks it on every operation,
+including reads and writes through existing handles.
+
+This is an internal Rust interface. Data lives on the fixed kernel heap and
+disappears on reset. There is no disk backend or userspace file descriptor
+table yet. See the [kernel specification](docs/KERNEL.md) for the limits of
+this first implementation.
+
+### Namespace control
+
+The [virtual filesystem at `/ns`](kernel/src/vfs/nsfs.rs) lists `self` and the
+child namespaces held by the caller. Opening `/ns/new` creates an empty
+namespace. Opening `/ns/clone` copies the current mount table. Both return
+a control handle. Read it for a local ID, then write one command at a time.
+
+```rust
+let mut child = owner.open("/ns/new")?;
+child.write(b"mount /data /work 2")?;
+child.write(b"restrict /work 0")?;
+child.write(b"unmount /work")?;
+```
+
+This kernel-side example assumes `/data` exists. Each `/ns/<id>` directory
+provides `ctl`, `mounts` and `status`. Closing the last control handle removes
+the ID. A clone receives its own child list. A new empty namespace has no
+control interface unless the creator explicitly mounts one.
+
 ## Early TTY
 
 Kernel code can use `print!` and `println!` with Rust formatting. They write to
@@ -94,7 +131,10 @@ make test-exceptions
 
 Tests use QEMU software emulation and Python 3.11 or later. Each run has
 a 30-second boot deadline. Adjust the OVMF path for your distribution.
-The suite exercises the text renderer on the host. QEMU checks normal and
+Run `make test-vfs` for the host-only filesystem tests. They cover all nine
+mount mode combinations, nested mounts, whiteouts, stale handles, revocation
+and the per-namespace `/ns` interface.
+`make test` also runs the text renderer tests. QEMU checks normal and
 panic boots with and without VGA, plus a serial input round trip. The panic
 test builds a separate `build/panic.iso`. The exception tests trigger a CPU
 divide error in `build/divide.iso` and [read a freshly unmapped page](docs/fault.png) in

@@ -80,19 +80,25 @@ pub(super) unsafe fn init(base: usize) {
     });
 }
 
+pub(crate) fn used_bytes() -> usize {
+    HEAP.0.with(|m| {
+        m.used
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum::<usize>()
+            * UNIT
+    })
+}
+
 pub(super) fn check() {
     use alloc::{boxed::Box, vec};
-    let count = || {
-        HEAP.0
-            .with(|m| m.used.iter().map(|w| w.count_ones()).sum::<u32>())
-    };
-    let before = count();
+    let before = used_bytes();
     {
         let data = core::hint::black_box(vec![0x5au8; 8193]);
         let value = core::hint::black_box(Box::new(0x1234_u64));
         assert_eq!(data[8192], 0x5a);
         assert_eq!(*value, 0x1234);
-        assert!(count() > before);
+        assert!(used_bytes() > before);
         let layout = Layout::from_size_align(33, 8192).unwrap();
         // SAFETY: nonzero layout and matching deallocation, no use after free.
         unsafe {
@@ -101,7 +107,7 @@ pub(super) fn check() {
             HEAP.dealloc(block, layout);
         }
     }
-    assert_eq!(count(), before);
+    assert_eq!(used_bytes(), before);
     // At boot the heap is otherwise empty. Reuse the entire span and
     // verify that exhaustion returns null without damaging the allocation.
     let whole = Layout::from_size_align(SIZE, 4096).unwrap();
@@ -111,5 +117,5 @@ pub(super) fn check() {
         assert!(HEAP.alloc(Layout::new::<u8>()).is_null());
         HEAP.dealloc(block, whole);
     }
-    assert_eq!(count(), before);
+    assert_eq!(used_bytes(), before);
 }
