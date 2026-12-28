@@ -144,7 +144,7 @@ unmapped address. Use `make clean` to remove build outputs.
 ## Design
 
 The kernel provides mechanisms for process isolation. The distribution
-chooses which resources each process sees. The two specifications are in Russian.
+chooses which resources each process sees.
 
 - [Kernel and ABI](docs/KERNEL.md) covers the proposed system calls, mount modes and revocation.
 - [Userspace](docs/USERSPACE.md) describes services, user profiles and the Mount Package Manager.

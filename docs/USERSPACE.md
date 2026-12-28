@@ -1,53 +1,53 @@
-# MountyOS — пользовательское пространство
+# MountyOS userspace
 
-**Статус** · Проект спецификации дистрибутива. Команды и конфигурации ниже показывают предполагаемое поведение. Форматы с пометкой «предложение» ещё можно менять.
+**Status** · Draft distribution specification. The commands and configuration examples describe intended behavior. Formats marked as proposals may change.
 
-**Связанный документ** · [Mounty Kernel — архитектура ядра и ABI](KERNEL.md)
+**Related document** · [Mounty Kernel architecture and ABI](KERNEL.md)
 
-MountyOS собирает окружение каждого процесса из доступных ему веток VFS. Например, браузер получает файлы программы по пути `/self/base` и один профиль по пути `/self/data`. Выбор профиля, подключение сервисов и правила приватности реализованы в пользовательском пространстве.
+MountyOS builds each process's environment from the VFS subtrees available to it. For example, a browser receives its program files at `/self/base` and one profile at `/self/data`. Userspace selects the profile, connects services and applies privacy rules.
 
-## 1. Компоненты дистрибутива
+## 1. Distribution components
 
-Собственный userspace пишем на Rust. Сторонние программы могут использовать любой язык с поддержкой ABI Mounty Kernel.
+MountyOS uses Rust for its own userspace. Third-party programs can use any language that supports the Mounty Kernel ABI.
 
-| Путь в репозитории | Ответственность |
+| Repository path | Responsibilities |
 | --- | --- |
-| `userspace/init/` | Первый процесс, запуск системных служб и начальная выдача ресурсов |
-| `userspace/login/` | Вход в систему, сборка NS сессии и публикация разрешённых веток |
-| `userspace/userd/` | Учётные записи, домашние каталоги, чтение и проверка правил приватности |
-| `userspace/shell/` | Командная оболочка, раскрытие `~` и запуск программ |
-| `userspace/mpm/` | Команды управления приложениями и профилями |
-| `userspace/mpmd/` | Установка и обновление пакетов через `/srv/mpm` |
-| `userspace/libs/libmounty/` | Обёртки Rust над системными вызовами и протоколом сервисов |
-| `userspace/libs/libmpm/` | Чтение манифеста, сборка NS приложения и вызов `spawn` |
-| `userspace/sudod/` | Запуск команд с явно выданными дополнительными полномочиями |
-| `userspace/netd/`, `userspace/guid/`, `userspace/audiod/` | Сеть, графика и звук |
-| `userspace/drivers/`, `userspace/fs/`, `userspace/utils/` | Драйверы, файловые системы и базовые утилиты |
+| `userspace/init/` | Start as the first process, launch system services and grant initial access to resources |
+| `userspace/login/` | Sign users in, build the session namespace (NS) and publish permitted subtrees |
+| `userspace/userd/` | Manage accounts and home directories, read and validate privacy rules |
+| `userspace/shell/` | Interpret commands, expand `~` and launch programs |
+| `userspace/mpm/` | Provide commands for managing applications and profiles |
+| `userspace/mpmd/` | Install and update packages through `/srv/mpm` |
+| `userspace/libs/libmounty/` | Provide Rust wrappers for system calls and the service protocol |
+| `userspace/libs/libmpm/` | Read manifests, build application namespaces and call `spawn` |
+| `userspace/sudod/` | Run commands with explicitly granted additional authority |
+| `userspace/netd/`, `userspace/guid/`, `userspace/audiod/` | Provide networking, graphics and audio |
+| `userspace/drivers/`, `userspace/fs/`, `userspace/utils/` | Provide drivers, filesystems and basic utilities |
 
-Системные компоненты обращаются к ядру через `abi/`. Для запуска `init` и первых демонов достаточно обычных исполняемых файлов. Менеджер пакетов на этом этапе не требуется.
+System components use the kernel interface defined in `abi/`. Regular executables suffice to start `init` and the first daemons. The package manager is optional at this stage.
 
-## 2. Корень сессии
+## 2. Session root
 
-Пути в этом разделе описывают то, что видит процесс. Содержимое одного и того же пути может отличаться в разных NS.
+These paths describe what a process sees. The same path can expose different contents in different namespaces.
 
-| Путь | Назначение |
+| Path | Purpose |
 | --- | --- |
-| `/sys` | Доступная часть виртуальной ФС ядра, включая сведения о процессах и памяти |
-| `/srv` | Точки входа сервисов, выданные конкретной сессии или приложению |
-| `/apps` | Каталоги установленных программ и доступных профилей |
-| `/cfg` | Системная конфигурация |
-| `/users` | Домашние каталоги с учётом правил видимости |
-| `/self` | Окружение конкретного приложения, которое собирает загрузчик |
+| `/sys` | The visible portion of the kernel's virtual filesystem, including process and memory information |
+| `/srv` | Service endpoints granted to the session or application |
+| `/apps` | Directories for installed programs and accessible profiles |
+| `/cfg` | System configuration |
+| `/users` | Home directories filtered by visibility rules |
+| `/self` | The application environment assembled by the launcher |
 
-После старта `init` предоставляет демонам нужные им ресурсы. При входе `login` получает от `userd` сведения об учётной записи, собирает окружение и запускает оболочку или графическую сессию. Оболочка Bob раскрывает `~` в `/users/bob`.
+At startup, `init` grants daemons the resources they need. At sign-in, `login` obtains account information from `userd`, builds the environment and starts a shell or graphical session. Bob's shell expands `~` to `/users/bob`.
 
-## 3. Пользователи и приватность
+## 3. Users and privacy
 
-### Домашние каталоги
+### Home directories
 
-В собственной сессии Alice получает прямой доступ к `/users/alice` с `W_WRITE`. Для других сессий `login` публикует представления каталога с разрешённым режимом и масками скрытых путей. Прямой доступ к исходному дереву через другой путь в такую сессию не выдаётся.
+Alice has direct `W_WRITE` access to `/users/alice` in her own session. For other sessions, `login` publishes views of that directory with the permitted access mode and masks for hidden paths. Those sessions receive no alternate path to the unfiltered source tree.
 
-**Предложение для `~/.privacy`.** Пути отсчитываются от корня защищаемого каталога. Для новых профилей предлагается закрытая видимость по умолчанию.
+**Proposed `~/.privacy` format** · Paths are relative to the root of the protected directory. New profiles would be private by default.
 
 ```text
 default hide
@@ -55,7 +55,7 @@ show Public
 show Projects/shared
 ```
 
-В более открытом режиме владелец мог бы скрывать отдельные пути.
+An owner who prefers broader visibility could hide individual paths.
 
 ```text
 default show
@@ -64,36 +64,36 @@ hide .privacy
 hide Documents/private
 ```
 
-Оба примера иллюстрируют синтаксис. Раскрытие имён, приоритет пересекающихся правил и режим при отсутствии файла ещё нужно утвердить.
+Both examples illustrate the proposed syntax. Name expansion, precedence among overlapping rules and the fallback when the file is absent remain open.
 
-### Изменение правил во время сессии
+### Changing rules during a session
 
-1. Alice сохраняет правила. `userd` проверяет их и сообщает `login`, какие представления нужно изменить.
-2. `login` публикует обновление в общем источнике, через который другие сессии получили доступ к каталогу Alice.
-3. VFS учитывает ограничения при следующих обращениях. Клоны и производные монтирования зависят от того же источника, даже если получатель переименовал путь.
+1. Alice saves her rules. `userd` validates them and tells `login` which views need updating.
+2. `login` publishes the update at the shared source through which other sessions gained access to Alice's directory.
+3. The VFS applies the restrictions to subsequent requests. Clones and derived mounts depend on the same source even if the recipient renamed the path.
 
-Так `userd` участвует в изменении правил, а обычные чтения идут через VFS. Нужны механизм уведомления о сохранении и атомарная публикация правил. До решения этих вопросов нельзя гарантировать мгновенное применение изменений.
+This lets `userd` handle policy changes while ordinary reads go through the VFS. Immediate enforcement requires a way to detect saves and publish rules atomically. Both mechanisms remain open.
 
-**Пример отзыва.** Bob смонтировал доступный ему каталог Alice как `/saved`. После скрытия пути закрывается доступ к оригиналу и через `/saved`. Независимая копия, сделанная до отзыва, остаётся у Bob. Гарантии для открытых fd и отображённой памяти определяет [спецификация ядра](KERNEL.md).
+**Revocation example** · Bob mounts a directory that Alice shared with him at `/saved`. When Alice hides the path, Bob loses access to the original through `/saved` as well. Bob keeps any independent copy he made before revocation. The [kernel specification](KERNEL.md) covers open file descriptors and memory mappings.
 
-## 4. Приложения и профили
+## 4. Applications and profiles
 
-Приложение представляет собой обычный каталог. Определённое расположение файлов позволяет загрузчику найти исполняемый образ и данные. Ядро видит только типы `file` и `dir`.
+An application is a regular directory. A standard layout lets the launcher locate its executable and data. The kernel recognizes only `file` and `dir` nodes.
 
-| Путь на примере Browser | Содержимое |
+| Example path for Browser | Contents |
 | --- | --- |
-| `/apps/Browser/base/main` | Исполняемый файл |
-| `/apps/Browser/base/manifest` | Идентификатор, версия, точка входа и запросы ресурсов |
-| `/apps/Browser/base/lib/` | Библиотеки конкретной версии приложения |
-| `/apps/Browser/base/assets/` и `/apps/Browser/base/icon` | Ресурсы и иконка |
-| `/apps/Browser/data/alice/` | Настройки, история и другие данные Alice |
-| `/apps/Browser/data/bob/` | Данные Bob |
+| `/apps/Browser/base/main` | Executable |
+| `/apps/Browser/base/manifest` | Identifier, version, entry point and resource requests |
+| `/apps/Browser/base/lib/` | Libraries for this version of the application |
+| `/apps/Browser/base/assets/` and `/apps/Browser/base/icon` | Assets and icon |
+| `/apps/Browser/data/alice/` | Alice's settings, history and other data |
+| `/apps/Browser/data/bob/` | Bob's data |
 
-Каталог `base` общий для пользователей установленной версии. Обновлением этой ветки управляет `mpmd`. Профили живут отдельно от содержимого пакета. В обычной сессии команды просмотра каталога и чтения файлов подчиняются тем же правилам видимости, что и запуск.
+Users of the same installed version share `base`. The `mpmd` daemon manages updates to that subtree. Profiles live separately from package contents. In a regular session, directory listings, file reads and application launches follow the same visibility rules.
 
-### Выдача доступа к профилю
+### Sharing a profile
 
-Владелец может разместить правила внутри `/apps/Browser/data/alice/.privacy`. Например, Alice разрешает Bob редактировать профиль, а Charlie читать его.
+The owner can place rules in `/apps/Browser/data/alice/.privacy`. In this example, Alice lets Bob edit her profile and gives Charlie read-only access.
 
 ```text
 default hide
@@ -101,42 +101,42 @@ bob w=1
 charlie w=0
 ```
 
-Это предложение для синтаксиса правил на весь профиль. Для остальных пользователей каталог скрыт. Даже при выдаче `W_WRITE` получатель не должен иметь возможности изменить, удалить или заменить действующие правила владельца. Точный способ хранения и защиты правил остаётся открытым.
+This proposed syntax applies to the whole profile. The directory stays hidden from everyone else. Even a recipient with `W_WRITE` must be unable to modify, remove or replace the owner's active rules. How to store and protect those rules remains open.
 
-Доступ на чтение профиля может раскрыть историю, сеансы и другие личные данные. Режим `W_RAM` защищает оригинал от изменений, сохраняя возможность читать разрешённые данные.
+Read access to a profile can reveal history, sessions and other personal data. `W_RAM` protects the original from changes while allowing the recipient to read the data covered by the grant.
 
-### Запуск через mpm
+### Launching applications with mpm
 
-`mpm` расшифровывается как **Mount Package Manager**. Команда `mpm run`, оболочка и графическое окружение используют общую библиотеку `libmpm`. При прямом вызове библиотеки из оболочки она сама становится родителем приложения. Запуск не требует полномочий демона установки `mpmd`.
+`mpm` stands for **Mount Package Manager**. The `mpm run` command, shell and graphical environment share the `libmpm` library. A shell that calls the library directly becomes the application's parent. Launching an application requires no privileges from the installation daemon `mpmd`.
 
-| Команда от имени Bob | Что видно по `/self/data` |
+| Command run by Bob | What the application sees at `/self/data` |
 | --- | --- |
-| `mpm run Browser` | Профиль Bob с прямой записью |
-| `mpm run -t Browser` | Профиль Bob с временным слоем `W_RAM` |
-| `mpm run -e Browser` | Пустой временный профиль |
-| `mpm run -u alice Browser` | Профиль Alice в пределах выданного доступа |
-| `mpm run -r -u alice Browser` | Профиль Alice только для чтения |
-| `mpm run -t -u alice Browser` | Профиль Alice под локальным RAM-слоем, если разрешено чтение |
+| `mpm run Browser` | Bob's profile with direct write access |
+| `mpm run -t Browser` | Bob's profile with a temporary `W_RAM` layer |
+| `mpm run -e Browser` | An empty temporary profile |
+| `mpm run -u alice Browser` | Alice's profile within the granted permissions |
+| `mpm run -r -u alice Browser` | A read-only view of Alice's profile |
+| `mpm run -t -u alice Browser` | Alice's profile under a local RAM layer if Bob has read access |
 
-Флаг `-u` выбирает **только профиль**. Bob сохраняет полномочия своей сессии. Если профиль скрыт, запуск с этим профилем завершается ошибкой. Режим `-t` относится к данным профиля. Подключённые сетевые и другие сервисы могут по-прежнему совершать внешние действия.
+The `-u` flag selects **only the profile**. Bob retains the authority of his own session. A launch that requests a hidden profile fails. The `-t` flag applies to profile data. Networking and other connected services can still cause external side effects.
 
-### Как libmpm собирает окружение
+### How libmpm builds the environment
 
-Для обычного запуска Browser в сессии Bob библиотека выполняет следующие действия.
+For a normal Browser launch in Bob's session, the library takes the following steps.
 
-1. Находит пакет и читает манифест из доступной ветки `/apps/Browser/base`.
-2. Создаёт пустое NS. Монтирует `/apps/Browser/base` в `/self/base` с `W_READ`.
-3. Монтирует `/apps/Browser/data/bob` непосредственно в `/self/data` с `W_WRITE`. Имя пользователя внутри этого пути отсутствует.
-4. Подключает разрешённые сервисы и выбранные пользователем документы. Полное дерево `/apps` и каталоги других профилей для этого не нужны.
-5. Вызывает `spawn` для `/apps/Browser/base/main` из NS вызывающего процесса, передавая подготовленное NS и аргументы.
+1. Locate the package and read its manifest from the visible `/apps/Browser/base` subtree.
+2. Create an empty namespace. Mount `/apps/Browser/base` at `/self/base` with `W_READ`.
+3. Mount `/apps/Browser/data/bob` directly at `/self/data` with `W_WRITE`. The application sees no username in that path.
+4. Mount permitted services and documents the user selected. This requires neither the full `/apps` tree nor other profile directories.
+5. Call `spawn` on `/apps/Browser/base/main` in the caller's namespace, passing the prepared namespace and arguments.
 
-Подготовка выполняется для запускаемого приложения. При входе пользователя не требуется поочерёдно монтировать все профили в `/self`. Ядро не выбирает пользователя и не добавляет `/self` автоматически.
+The launcher prepares the environment for each application at launch time. Login does not need to mount every profile at `/self`. The kernel neither selects a user nor adds `/self` automatically.
 
-## 5. Пакеты и обновления
+## 5. Packages and updates
 
-Формат `.mpk` предполагает архив содержимого `base` с манифестом и данными для проверки пакета. Пользовательские профили в него не входят. Базовый сценарий установки не требует выполнения произвольного установочного скрипта.
+The proposed `.mpk` format archives the contents of `base` along with a manifest and package verification data. User profiles remain outside the archive. A standard installation requires no arbitrary installation script.
 
-**Пример манифеста.** Имя архитектуры в примере условное.
+**Example manifest** · The architecture name is illustrative.
 
 ```text
 name Browser
@@ -150,69 +150,69 @@ request /srv/net w=1
 optional /srv/notify w=1
 ```
 
-Манифест перечисляет запросы. Каждый ресурс должен быть доступен вызывающей стороне и разрешён политикой запуска. Само наличие строки `request` полномочий не даёт.
+The manifest lists requests. Each resource must be accessible to the caller and allowed by the launch policy. A `request` entry alone grants no authority.
 
-| Команда | Ожидаемый результат |
+| Command | Expected result |
 | --- | --- |
-| `mpm install Browser` | Проверить и установить готовый пакет |
-| `mpm list`, `mpm info Browser` | Показать установленные пакеты или сведения о программе |
-| `mpm update Browser`, `mpm update` | Обновить выбранную программу или все установленные пакеты |
-| `mpm rollback Browser` | Вернуться к сохранённой версии при наличии совместимых данных |
-| `mpm remove Browser` | Удалить программу, сохранив пользовательские профили |
-| `mpm install --from-source Browser` | В перспективе собрать пакет из исходников и установить его. Краткая форма — `-s` |
+| `mpm install Browser` | Verify and install a prebuilt package |
+| `mpm list`, `mpm info Browser` | List installed packages or show application details |
+| `mpm update Browser`, `mpm update` | Update one application or all installed packages |
+| `mpm rollback Browser` | Restore a saved version if the data is compatible |
+| `mpm remove Browser` | Remove the application and preserve user profiles |
+| `mpm install --from-source Browser` | Build and install from source in a future release. The short form is `-s` |
 
-Цель обновления — атомарно заменить `base` для будущих запусков. Уже запущенные процессы должны видеть согласованную старую версию до освобождения своих ссылок. Смена версии и отзыв доступа имеют разные последствия. Механизм замены и правила миграции данных ещё предстоит определить.
+An update should replace `base` atomically for future launches. Running processes should retain a consistent view of the old version until they release their references. Replacing a version and revoking access have different effects. The replacement mechanism and data migration rules remain open.
 
-**Сборка из исходников** запланирована на будущее. Предлагается заранее получать исходники и зависимости, затем запускать сборку в отдельном NS с доступом на чтение к инструментам и зависимостям. Временные изменения остаются в RAM, результат попадает в выделенный каталог вывода. Готовый `.mpk` проходит обычную проверку и установку. Для программы с другой ОС по-прежнему нужен порт или совместимая среда.
+**Building from source** is a long-term goal. The proposed workflow fetches sources and dependencies in advance, then runs the build in a separate namespace with read-only access to tools and dependencies. Temporary changes stay in RAM. The build writes its output to a dedicated directory. The resulting `.mpk` goes through normal verification and installation. Software written for another OS still needs a port or a compatible runtime.
 
-## 6. Сервисы в /srv
+## 6. Services under /srv
 
-Сервис получает запросы VFS через `serve`. Для сложных ресурсов используется общее соглашение об именах.
+A service receives VFS requests through `serve`. Complex resources follow a shared naming convention.
 
-| Узел | Пример | Смысл |
+| Node | Example | Purpose |
 | --- | --- | --- |
-| `ctl` | `/srv/audio/ctl` | Текстовые команды управления, например `volume 70` |
-| `data` | `/srv/audio/data` | Поток байтов или доступный через `mmap` буфер |
-| `status` | `/srv/audio/status` | Текущее состояние с доступом на чтение |
+| `ctl` | `/srv/audio/ctl` | Text commands such as `volume 70` |
+| `data` | `/srv/audio/data` | Byte stream or buffer accessible through `mmap` |
+| `status` | `/srv/audio/status` | Read-only description of the current state |
 
-### Логи и уведомления
+### Logs and notifications
 
-Для `/srv/log` и `/srv/notify` применяется модель почтового ящика. Клиенту даётся `W_WRITE`. Демон буферизует записи раздельно по идентификаторам открытых объектов и завершает строку по переводу строки или `close`. Чтение возвращает EOF. Усечение клиентского файла не затрагивает архив.
+The `/srv/log` and `/srv/notify` endpoints use a mailbox model. Clients receive `W_WRITE` access. The daemon buffers writes separately for each open-object ID and completes a line on a newline or `close`. Reads return EOF. Truncating the client-facing file leaves the archive intact.
 
-### Сеть
+### Networking
 
-Сетевой стек обслуживает `netd` через `/srv/net`. Прямое открытие `/srv/net/tcp/example.com:443` устанавливает TCP-соединение и возвращает поток байтов. Номер порта сам по себе не включает TLS.
+The `netd` daemon exposes the network stack through `/srv/net`. Opening `/srv/net/tcp/example.com:443` directly establishes a TCP connection and returns a byte stream. The port number alone does not enable TLS.
 
-Для управления соединением предусмотрен следующий порядок.
+For explicit connection management, a client or server follows these steps.
 
-1. Открытие `/srv/net/tcp/clone` создаёт соединение и возвращает дескриптор его `ctl`.
-2. Чтение `ctl` выдаёт идентификатор. Команды `connect`, `announce` и `close` меняют состояние.
-3. Сервер открывает `/srv/net/tcp/{id}/listen` и ждёт входящего подключения. Полученный дескриптор относится к `ctl` нового соединения.
-4. Обмен байтами идёт через `data`. Для диагностики доступны `status`, `local` и `remote`.
+1. Open `/srv/net/tcp/clone` to create a connection and receive a handle to its `ctl` file.
+2. Read `ctl` to obtain the ID. Use `connect`, `announce` and `close` to change the connection state.
+3. A server opens `/srv/net/tcp/{id}/listen` and waits for an incoming connection. The returned handle refers to the new connection's `ctl` file.
+4. Exchange bytes through `data`. Use `status`, `local` and `remote` for diagnostics.
 
-В NS приложения можно включить прокси вместо системного `/srv/net`. Для изоляции от сети нужно учитывать открытые каналы и другие сервисы с сетевыми полномочиями. Даже открытие виртуального файла на чтение может вызвать действие сервиса.
+An application's namespace can expose a proxy in place of the system-wide `/srv/net`. Network isolation must also account for open channels and other services with network access. Even opening a virtual file for reading can trigger a service action.
 
-### Дополнительные полномочия
+### Additional privileges
 
-`init` запускает `sudod` с полномочиями, необходимыми для одобренных операций. Клиент `sudo` обращается к `/srv/sudo`. Демон проверяет запрос по своей закрытой базе и сам вызывает `spawn` с подготовленным NS. Для редактирования одного конфига он может выдать прямую запись только на этот файл.
+`init` starts `sudod` with the authority needed for approved operations. The `sudo` client sends requests to `/srv/sudo`. The daemon checks each request against its private database and calls `spawn` with a prepared namespace. To edit one configuration file, it can grant direct write access to that file alone.
 
-Предлагаемый режим `sudo --dry` помещает изменяемые файловые ветки под `W_RAM`. Для полноценного предпросмотра также требуется отдельно ограничить сервисы с внешними побочными эффектами.
+The proposed `sudo --dry` mode places writable filesystem subtrees under `W_RAM`. A reliable preview also requires separate restrictions on services with external side effects.
 
-## 7. Границы проекта и открытые решения
+## 7. Project scope and open decisions
 
-Linuxlator рассматривается как самостоятельная программа вне основного репозитория. MountyOS не зависит от её установки. Нативные компиляторы и сборка системы из самой MountyOS остаются долгосрочными целями.
+Linuxlator is envisioned as a standalone program outside the main repository. MountyOS can run without it. Native compilers and building MountyOS from within the system remain long-term goals.
 
-Перед реализацией требуется согласовать следующие вопросы.
+The following questions need answers before implementation.
 
-- Кто публикует каждое общее представление, как `userd` узнаёт об изменениях `.privacy` и как защищены правила при выдаче права записи на каталог.
-- Как выдаются доступ к устройствам, терминал и каналы ввода-вывода. Как создаётся пустой временный профиль и ограничивается расход RAM.
-- Какой формат получат манифесты и рецепты сборки, откуда берутся доверенные пакеты и как выполняется откат при изменении формата профиля.
+- Who publishes each shared view? How does `userd` detect changes to `.privacy`? How are rules protected when a recipient can write to the directory?
+- How do processes receive device access, terminals and I/O channels? How is an empty temporary profile created and its RAM usage limited?
+- Which formats should manifests and build recipes use? Where do trusted packages come from? How should rollback work after a profile format change?
 
-## 8. Проверки дистрибутива
+## 8. Distribution checks
 
-- Два пользователя запускают одну версию Browser. Оба видят `/self/data`, но сохраняют настройки в разные каталоги.
-- Alice разрешает Bob только чтение. Временный запуск с её профилем допускает локальные изменения, а исходные данные остаются прежними.
-- Закрытый профиль отсутствует в выдаче каталога и недоступен по известному имени, включая запуск с `-u`.
-- Запрос сети в манифесте не создаёт доступ к сети при отказе политики запуска.
-- Обновление или удаление пакета не уничтожает данные пользователей.
-- Запуск обычного файла через `spawn` работает без манифеста, `mpmd` и автоматического `/self`.
+- Two users run the same Browser version. Both see `/self/data` and save settings to separate directories.
+- Alice grants Bob read-only access. A temporary launch lets Bob make local changes while preserving Alice's original data.
+- A hidden profile is absent from directory listings and inaccessible by name, including through `-u`.
+- A network request in the manifest grants no network access when the launch policy denies it.
+- Updating or removing a package preserves user data.
+- A regular file can run through `spawn` without a manifest, `mpmd` or an automatic `/self` mount.

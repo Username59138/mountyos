@@ -1,190 +1,190 @@
-# Mounty Kernel — архитектура ядра
+# Mounty Kernel architecture and ABI
 
-**Статус** · Проект спецификации. Сигнатуры описывают смысл операций. Числовые значения ABI, кроме режимов `w`, ещё предстоит согласовать.
+**Status** · Draft specification. The signatures describe what each operation does. Only the numeric values of the `w` modes are fixed.
 
-**Связанный документ** · [MountyOS — пользовательское пространство](USERSPACE.md)
+**Related document** · [MountyOS userspace](USERSPACE.md)
 
-**Реализация 0.0.1** · На x86-64 ядро устанавливает GDT, TSS и IDT, обрабатывает исключения и получает карту памяти Limine. [Менеджер памяти](../kernel/src/mm/) выделяет физические страницы по 4 КиБ, управляет отображениями ядра и выделяет 1 МиБ под кучу. [Планировщик](../kernel/src/sched.rs) переключает до восьми потоков ядра на одном процессоре по таймеру PIT. Все потоки работают в одном адресном пространстве. [VFS](../kernel/src/vfs/) работает в памяти и поддерживает пространства имён. Пользовательские процессы и системные вызовы пока описаны только в спецификации.
+**Implemented in 0.0.1** · On x86-64, the kernel sets up the GDT, TSS and IDT, handles exceptions and reads the Limine memory map. The [memory manager](../kernel/src/mm/) allocates 4 KiB physical pages, manages kernel mappings and reserves 1 MiB for the heap. The [scheduler](../kernel/src/sched.rs) uses the PIT to switch between up to eight kernel threads on a single CPU. All threads share one address space. The [VFS](../kernel/src/vfs/) runs in memory and supports namespaces. User processes and system calls are still at the design stage.
 
-Mounty Kernel предоставляет процессам память, процессорное время и доступ к ресурсам через виртуальную файловую систему (VFS). Ядро проверяет, откуда процесс получил доступ и какие операции ему разрешены. Решения о том, кому открыть домашний каталог или какой профиль дать браузеру, принимает дистрибутив.
+Mounty Kernel provides memory, CPU time and access to resources through the virtual filesystem (VFS). It checks where a process obtained access and which operations the grant permits. The distribution decides who can see a home directory and which profile a browser receives.
 
-## 1. Граница ядра
+## 1. Kernel responsibilities
 
-| Подсистема | Ответственность |
+| Subsystem | Responsibilities |
 | --- | --- |
-| Память | Физические страницы, адресные пространства, отображения и освобождение памяти |
-| Процессы | Загрузка исполняемого файла, планирование, переключение контекста и завершение |
-| VFS | Разрешение путей, пространства имён, делегирование, маски и слои Copy-on-Write |
-| Связь с сервисами | Регистрация обработчиков, доставка запросов и возврат результатов клиенту |
+| Memory | Physical pages, address spaces, mappings and reclamation |
+| Processes | Loading executables, scheduling, context switching and termination |
+| VFS | Path resolution, namespaces, delegation, masks and copy-on-write layers |
+| Service communication | Registering handlers, delivering requests and returning results to clients |
 
-Архитектурный код обслуживает прерывания, исключения и другие низкоуровневые операции, необходимые этим подсистемам. Драйверы устройств, дисковые ФС, сеть, графика и звук работают в пользовательском пространстве.
+Architecture-specific code handles interrupts, exceptions and other low-level operations these subsystems require. Device drivers, disk filesystems, networking, graphics and audio belong in userspace.
 
-**Ограничения архитектуры**
+**Architectural constraints**
 
-- Ядро не хранит пользователей, группы, UID, GID, права суперпользователя, ACL или биты `rwx`. В ABI нет `chmod`, `chown` и `setuid`.
-- Процессы создаются через `spawn`. Системного вызова `fork` нет.
-- Нет `ioctl` и BSD-сокетов. Управление сервисами идёт через VFS.
-- Режимы доступа «только запись» и «только добавление» не входят в `w`. Сервис сам определяет результат чтения и записи.
-- Ядро не распознаёт пакеты, профили, манифесты, `.privacy` и каталоги приложений. Специального узла `app` и автоматического монтирования `/self` нет.
-- Совместимость с Linux находится вне области ответственности ядра.
+- The kernel tracks no users, groups, UIDs, GIDs, superuser privileges, ACLs or `rwx` bits. The ABI excludes `chmod`, `chown` and `setuid`.
+- Processes start through `spawn`. There is no `fork` system call.
+- Services use the VFS for control. The kernel provides neither `ioctl` nor BSD sockets.
+- The `w` modes exclude write-only and append-only access. Each service defines how it handles reads and writes.
+- The kernel has no knowledge of packages, profiles, manifests, `.privacy` or application directories. There is no special `app` node or automatic `/self` mount.
+- Linux compatibility falls outside the kernel's scope.
 
-## 2. Объекты и пространства имён
+## 2. Objects and namespaces
 
-VFS различает два типа узлов. `file` представляет поток байтов, `dir` сопоставляет имена дочерним узлам. Исполняемый образ хранится в обычном файле. Для запуска ядро проверяет доступность файла и корректность формата образа.
+The VFS recognizes two node types. A `file` holds a stream of bytes. A `dir` maps names to child nodes. An executable image lives in a regular file. Before starting a process, the kernel checks access to the file and validates the image format.
 
-**Пространство имён (NS)** содержит таблицу монтирований и локальные маски путей. При наличии ветки управления текущее NS доступно через `/ns/self`. Дескриптор NS даёт возможность собирать в нём окружение. PID сам по себе такого полномочия не даёт.
+A **namespace (NS)** contains a mount table and local path masks. When the control interface is mounted, `/ns/self` refers to the current namespace. A namespace handle lets its holder configure that namespace. A PID alone grants no such authority.
 
-| Операция | Что получается |
+| Operation | Result |
 | --- | --- |
-| `open("/ns/new")` | Пустое NS без унаследованных веток |
-| `open("/ns/clone")` | Независимая копия таблицы текущего NS со ссылками на те же источники |
-| `write(ctl, "mount src dst w")` | Источник из текущего NS доступен по пути `dst` в целевом NS |
-| `write(ctl, "unmount dst")` | Убирает локальное монтирование или скрывает путь маской |
-| `spawn(file, ns, args)` | Новый процесс получает копию подготовленного NS |
+| `open("/ns/new")` | An empty namespace with no inherited mounts |
+| `open("/ns/clone")` | An independent copy of the current mount table referencing the same sources |
+| `write(ctl, "mount src dst w")` | Makes a source from the current namespace available at `dst` in the target namespace |
+| `write(ctl, "unmount dst")` | Removes a local mount or masks the path |
+| `spawn(file, ns, args)` | Starts a process with a copy of the prepared namespace |
 
-Копирование таблицы сохраняет происхождение доступа. Изменение произвольной локальной точки монтирования в одной копии не перестраивает остальные. Ограничение общего источника действует на все зависимые ссылки.
+Copying a mount table preserves the origin of each grant. Changing a local mount point in one copy leaves the other tables intact. Restricting a shared source affects every reference that depends on it.
 
-Для каждой производной ссылки VFS должна знать исходное монтирование, относительный путь в нём, место назначения и запрошенный `w`. При наличии RAM-слоя ссылка удерживает и его. Конкретное представление этих данных в памяти остаётся деталью реализации.
+For each derived reference, the VFS must track the source mount, the relative path within it, the destination and the requested `w` mode. The reference also keeps any associated RAM layer alive. The in-memory representation is an implementation detail.
 
-### Виртуальная ветка `/ns`
+### The `/ns` control interface
 
-Ядро монтирует `/ns` в начальное пространство имён. Оно хранит локальную таблицу доступных дочерних NS. При повторном монтировании ветки управления и при клонировании `self` и таблица детей относятся к получателю. В пустом NS ветки управления нет. Её можно выдать отдельно, например командой `mount /ns /ns 1`.
+The kernel mounts `/ns` in the bootstrap namespace. Each namespace has a local table of accessible children. When a namespace receives the control interface through a mount or a clone, `self` and the child table refer to the recipient. An empty namespace starts without this interface. The creator can grant it separately with `mount /ns /ns 1`.
 
-| Путь | Поведение |
+| Path | Behavior |
 | --- | --- |
-| `/ns` | Показывает `new`, `clone`, `self` и номера доступных детей |
-| `/ns/new`, `/ns/clone` | Открытие создаёт NS и возвращает его `ctl`. Проверка через `stat` ничего не создаёт |
-| `/ns/self/ctl`, `/ns/<id>/ctl` | Чтение возвращает `self` или локальный номер с переводом строки. Запись выполняет команду |
-| `/ns/<id>/mounts` | Пути монтирований в целевом NS и фактические режимы `w`, по записи на строку |
-| `/ns/<id>/status` | Локальный идентификатор и количество доступных монтирований |
+| `/ns` | Lists `new`, `clone`, `self` and the IDs of accessible children |
+| `/ns/new`, `/ns/clone` | Opening either file creates a namespace and returns its `ctl` handle. Calling `stat` creates nothing |
+| `/ns/self/ctl`, `/ns/<id>/ctl` | A read returns `self` or the local ID followed by a newline. A write executes a command |
+| `/ns/<id>/mounts` | Lists mount paths in the target namespace and their effective `w` modes, one entry per line |
+| `/ns/<id>/status` | Reports the local ID and number of accessible mounts |
 
-У `self` тоже есть `mounts` и `status`. Номер действует только в таблице владельца и не переиспользуется. Открытый `ctl` удерживает ссылку на дочернее NS. После закрытия последнего такого дескриптора запись исчезает, даже если открыт `status`. Права на управление не дают доступа к данным через `/ns/<id>/root`. Такого интерфейса нет.
+The `self` directory also contains `mounts` and `status`. IDs are local to the owner's table and are never reused. Each open `ctl` handle keeps the child namespace alive. Closing the last one removes its entry even if `status` remains open. Management access provides no way to browse the child's data through `/ns/<id>/root`. That interface does not exist.
 
-Один вызов `write` принимает одну команду в UTF-8. Допускается завершающий перевод строки. Поля разделяются одним пробелом или табуляцией, если пути содержат пробелы.
+Each `write` accepts one UTF-8 command with an optional trailing newline. Separate fields with a single space. If paths contain spaces, use tabs between all fields.
 
-- `mount /data /work 2` берёт источник из NS вызывающего и создаёт монтирование в целевом NS с режимом 0, 1 или 2.
-- `restrict /work 0` понижает права монтирования и вложенных веток до чтения.
-- `unmount /work` снимает монтирование или скрывает путь.
+- `mount /data /work 2` resolves the source in the caller's namespace and mounts it in the target namespace. The last field selects mode 0, 1 or 2.
+- `restrict /work 0` makes the mount and its nested mounts read-only.
+- `unmount /work` removes the mount or masks the path.
 
-Ветку управления можно передать целиком с режимом 0 или 1. При режиме 0 создание, клонирование и запись в `ctl` запрещены. Режим 2 для этой ветки отклоняется, включая её передачу в составе более широкой ветки. У команд управления есть побочные эффекты, которые нельзя изолировать копированием байтов. Снятие монтирования отзывает доступ через ранее открытые дескрипторы.
+The control interface can be delegated as a whole in mode 0 or 1. Mode 0 blocks creation, cloning and writes to `ctl`. The kernel rejects mode 2 even when the interface is part of a larger subtree. Copying bytes cannot isolate the side effects of control commands. Unmounting the interface revokes access through previously opened handles.
 
-### Границы реализации 0.0.1
+### Implementation limits in 0.0.1
 
-- Внутренний интерфейс Rust работает в одном потоке ядра. При загрузке создаётся корень в RAM с веткой управления `/ns`. После перезагрузки данные исчезают. Ядро не создаёт каталоги дистрибутива.
-- `Namespace::new` создаёт пустое NS, `clone_ns` копирует таблицу. Метод `source.mount(&target, src, dst, mode)` монтирует файл или каталог вместе с уже вложенными монтированиями. Родительский каталог назначения должен существовать. Чтобы снять ветку, сначала снимают вложенные монтирования.
-- `create` создаёт файл или каталог. `open` возвращает объект с собственной позицией для `read` и `write`. Метод `readdir` возвращает видимые имена без дублей. Дескриптор закрывается при освобождении объекта. Эти методы пока не определяют двоичный ABI.
-- У каждого монтирования есть ссылка на источник, относительный путь и идентификатор исходного узла. Таблица монтирований и открытые дескрипторы хранят пути. Узлы файловой системы хранятся в дереве по компонентам имени. Слой `W_RAM` копирует содержимое файла целиком при первой записи.
-- Для путей принимаются абсолютные имена UTF-8 без пустых компонентов, `.`, `..` и нулевого байта. Временные пределы составляют 255 байт на имя, 1024 байта и 32 компонента на путь с учётом источника, 16 звеньев в цепочке с учётом корня и базового слоя. Данные и метаданные размещаются в общей куче ядра размером 1 МиБ. Квот и полной обработки исчерпания памяти для метаданных пока нет.
+- The internal Rust interface runs on one kernel thread. Boot creates a RAM-backed root with `/ns` mounted. Data disappears on reset. The distribution supplies its own directory layout.
+- `Namespace::new` creates an empty namespace. `clone_ns` copies the mount table. The method `source.mount(&target, src, dst, mode)` mounts a file or directory along with any existing nested mounts. The destination's parent directory must exist. Unmount nested mounts first.
+- `create` creates a file or directory. `open` returns a handle with its own offset for `read` and `write`. The `readdir` method lists visible names without duplicates. Dropping the handle closes it. These methods do not yet define a binary ABI.
+- Each derived mount holds a source reference, a relative path and the original node's identity. Mount tables and open handles store paths. The filesystem tree stores individual name components. A `W_RAM` layer copies the entire file on the first write.
+- Paths must be absolute UTF-8 strings without empty components, `.`, `..` or NUL bytes. Current limits are 255 bytes per name, 1,024 bytes and 32 components per path including the source, and 16 links per chain including the root and base layer. Data and metadata share the 1 MiB kernel heap. Quotas and complete handling of metadata allocation failures are still pending.
 
-## 3. Режимы доступа и делегирование
+## 3. Access modes and delegation
 
-| Значение | Имя | Чтение | Куда попадают изменения |
+| Value | Name | Read source | Write destination |
 | --- | --- | --- | --- |
-| 0 | `W_READ` | Из доступного представления | Запись, создание и удаление запрещены |
-| 1 | `W_WRITE` | Из доступного представления | В предоставленный источник, включая RAM-слой родителя |
-| 2 | `W_RAM` | Из локального слоя, затем из источника | В новый локальный слой в RAM |
+| 0 | `W_READ` | The visible view | Writes, creation and removal are denied |
+| 1 | `W_WRITE` | The visible view | The granted source, including a parent's RAM layer |
+| 2 | `W_RAM` | The local layer first, then the source | A new local layer in RAM |
 
-Цифры обозначают разные способы работы с записью. Сравнение чисел через `min` или `max` не выражает правила делегирования.
+The numeric values select write behavior. Neither `min` nor `max` captures the delegation rules.
 
-### Матрица mount
+### Mount delegation matrix
 
-Режим источника проверяется по фактическим полномочиям вызывающего процесса в момент монтирования.
+At mount time, the kernel checks the caller's effective access to the source.
 
-| Источник | Запрошено `W_READ` | Запрошено `W_WRITE` | Запрошено `W_RAM` |
+| Source | Request `W_READ` | Request `W_WRITE` | Request `W_RAM` |
 | --- | --- | --- | --- |
-| `W_READ` | Читать | `EACCES` | Создать новый RAM-слой |
-| `W_WRITE` | Читать | Писать в источник | Создать новый RAM-слой |
-| `W_RAM` | Читать представление родителя | Писать в RAM-слой родителя | Создать ещё один RAM-слой |
+| `W_READ` | Read | `EACCES` | Create a new RAM layer |
+| `W_WRITE` | Read | Write to the source | Create a new RAM layer |
+| `W_RAM` | Read the parent's view | Write to the parent's RAM layer | Stack another RAM layer on top |
 
-**Пример.** Редактор открывает конфигурацию через `W_RAM` и передаёт дочернему процессу `W_WRITE` на эту ветку. Оба видят правки в одном слое. Исходная конфигурация на диске остаётся прежней. Если ребёнок запросит `W_RAM`, его новые правки будут видны только через второй слой.
+For example, an editor opens a configuration through `W_RAM` and grants a child process `W_WRITE` on that subtree. Both see changes in the same layer. The configuration on disk stays intact. If the child requests `W_RAM`, its subsequent edits are visible only through the second layer.
 
-## 4. Copy-on-Write и маски
+## 4. Copy-on-write and masks
 
-RAM-слой хранит изменённые данные, новые узлы и маркеры скрытия (whiteout). При завершении процесса ядро отпускает его ссылки. Слой освобождается, когда его больше не удерживают процессы, монтирования, дескрипторы или отображения.
+A RAM layer stores modified data, new nodes and markers that hide entries (whiteouts). When a process exits, the kernel releases its references. The layer is freed once no process, mount, handle or mapping holds a reference to it.
 
-| Операция | Правило |
+| Operation | Rule |
 | --- | --- |
-| Поиск, `open` для чтения, `stat` | Поиск идёт сверху вниз. Whiteout останавливает поиск и даёт `ENOENT`. Маска каталога закрывает и его содержимое |
-| Чтение каталога | Имена из слоёв объединяются без дублей. Скрытые имена исключаются |
-| `remove` в `W_RAM` | Узел исчезает из верхнего представления. Если снизу есть одноимённый узел, whiteout не даёт ему проявиться |
-| Создание поверх маски | При разрешённой записи новый узел создаётся локально в RAM, даже если окружающий каталог имеет `W_WRITE` |
-| Повторное удаление локальной замены | Скрытый исходный узел остаётся недоступным |
+| Lookup, `open` for reading, `stat` | Search from the top layer down. A whiteout stops the search with `ENOENT`. Masking a directory hides its contents too |
+| Directory listing | Merge names across layers, omit hidden entries and remove duplicates |
+| `remove` under `W_RAM` | Remove the node from the upper view. A whiteout keeps any lower entry with the same name hidden |
+| Creation over a mask | If writes are allowed, create the new node locally in RAM even when the surrounding directory uses `W_WRITE` |
+| Removing a local replacement | Keep the hidden original inaccessible |
 
-Локальная маска `unmount` принадлежит целевому NS. Маркер удаления в общем слое `W_RAM` виден всем, кто использует этот слой. Одинаковое представление маркеров допускает разные области действия. Маска не даёт права записи на ветке `W_READ`.
+A local `unmount` mask belongs to the target namespace. A deletion marker in a shared `W_RAM` layer affects everyone using that layer. Both use the same marker representation with different scopes. A mask grants no write access on a `W_READ` branch.
 
-## 5. Отзыв и изменение полномочий
+## 5. Revocation and changes to grants
 
-**Отзыв следует за источником доступа.** Это правило действует для клонов, новых пустых NS, повторных монтирований и цепочек из нескольких процессов. Независимое полномочие на тот же объект сохраняется.
+**Revocation follows the source of a grant.** This applies to clones, initially empty namespaces, repeated mounts and chains spanning multiple processes. An independent grant to the same object remains valid.
 
-Например, Bob получил каталог Alice через публичное представление. Он создал пустое NS и смонтировал доступный тогда подкаталог `.ssh` как `/saved`. Когда владелец публичного представления скрыл `.ssh`, путь `/saved` больше не даёт доступ к исходному каталогу. Личная ветка Alice остаётся доступной ей.
+Suppose Bob can see Alice's directory through a public view. He creates an empty namespace and mounts the currently visible `.ssh` subdirectory at `/saved`. When the owner of the public view hides `.ssh`, Bob loses access to the original directory through `/saved` as well. Alice retains access through her private mount.
 
-| Изменение общего источника | Что происходит у получателя |
+| Change to the shared source | Effect on the recipient |
 | --- | --- |
-| `W_WRITE` понижен до `W_READ` | Прямая запись прекращается. Чтение сохраняется |
-| То же понижение под `W_RAM` | Получатель по-прежнему может писать в свой RAM-слой. Делегированная запись в этот слой тоже сохраняется |
-| Путь скрыт | Новые обращения к исходному узлу через зависимые пути завершаются с `ENOENT` |
-| Данные уже независимо скопированы | Копия остаётся у получателя. Обращения за недостающими данными к отозванному источнику запрещены |
+| `W_WRITE` becomes `W_READ` | Direct writes stop. Reads still work |
+| The same downgrade beneath `W_RAM` | The recipient can still write to its RAM layer. Delegated writes to that layer still work |
+| A path is hidden | New attempts to access the original node through dependent paths return `ENOENT` |
+| Data was already copied independently | The recipient keeps the copy. Attempts to fetch missing data from the revoked source are denied |
 
-В 0.0.1 метод `restrict` понижает права монтирования и вложенных веток до `W_READ`. Перед каждой операцией открытый дескриптор заново проверяет цепочку источников, монтирование и идентичность узла. После отзыва или замены файла операция через старый дескриптор возвращает `Error::Access`. При одном лишь понижении прав чтение остаётся доступным.
+In 0.0.1, `restrict` downgrades a mount and its nested mounts to `W_READ`. Before each operation, an open handle rechecks the chain of grants, the mount and the node's identity. After revocation or file replacement, operations through the stale handle return `Error::Access`. A downgrade alone preserves read access.
 
-**Открытый вопрос.** При переходе к нескольким потокам нужно определить синхронизацию изменений общего источника с текущими операциями. Для `mmap` потребуется отзыв уже доступных страниц.
+**Open question** · Multithreaded access will require synchronization between updates to shared sources and operations in progress. Supporting `mmap` will also require revoking pages that are already accessible.
 
-## 6. ABI ядра
+## 6. Kernel ABI
 
-В проекте ABI осталось 11 системных вызовов. Управление NS использует файловые операции над `/ns`. Ниже приведены логические сигнатуры. Форматы структур, номера вызовов и соглашение о возврате ошибок пока открыты.
+The draft ABI has 11 system calls. Namespace management uses file operations on `/ns`. The signatures below describe the intended behavior. Structure layouts, system call numbers and error conventions remain open.
 
-| № | Системный вызов | Назначение |
+| # | System call | Purpose |
 | --- | --- | --- |
-| 1 | `open(path, flags) → fd` | Открыть файл или каталог в текущем NS |
-| 2 | `read(fd, buf, len) → n` | Прочитать байты, записи каталога или запросы сервиса |
-| 3 | `write(fd, buf, len) → n` | Передать данные файлу, сервису или клиенту через ответ сервиса |
-| 4 | `close(fd)` | Отпустить дескриптор файла, NS или сервиса |
-| 5 | `stat(path) → Stat` | Получить тип, размер и эффективный режим `w` |
-| 6 | `remove(path)` | Удалить узел в доступном для записи слое |
-| 7 | `spawn(file_path, ns, args) → pid` | Загрузить обычный файл и запустить процесс в копии NS, указанного дескриптором `ctl` |
-| 8 | `exit(code)` | Завершить процесс и отпустить его ресурсы |
-| 9 | `mmap(fd, len, flags) → ptr` | Выделить анонимную память либо отобразить файл или буфер сервиса |
-| 10 | `munmap(ptr, len)` | Снять отображение |
-| 11 | `serve(path) → srv_fd` | Зарегистрировать обработчик виртуальной ветки |
+| 1 | `open(path, flags) → fd` | Open a file or directory in the current namespace |
+| 2 | `read(fd, buf, len) → n` | Read bytes, directory entries or service requests |
+| 3 | `write(fd, buf, len) → n` | Send data to a file or service, or reply to a client |
+| 4 | `close(fd)` | Release a file, namespace or service handle |
+| 5 | `stat(path) → Stat` | Return the node type, size and effective `w` mode |
+| 6 | `remove(path)` | Remove a node from the writable layer |
+| 7 | `spawn(file_path, ns, args) → pid` | Load a regular file and start a process in a copy of the namespace identified by the `ctl` handle |
+| 8 | `exit(code)` | Terminate the process and release its resources |
+| 9 | `mmap(fd, len, flags) → ptr` | Allocate anonymous memory or map a file or service buffer |
+| 10 | `munmap(ptr, len)` | Remove a memory mapping |
+| 11 | `serve(path) → srv_fd` | Register a handler for a virtual subtree |
 
-### Запуск и управление процессами
+### Process launch and control
 
-Ядро разрешает `file_path` в NS вызывающего процесса. Образ можно загрузить даже при пустом целевом NS. Доступ к файлу образа и окружению родителя автоматически ребёнку не передаётся. Наследование открытых дескрипторов должно быть явным.
+The kernel resolves `file_path` in the caller's namespace. It can load the image even if the target namespace is empty. The child receives no automatic access to the executable file or the parent's environment. Inheritance of open descriptors must be explicit.
 
-Для управления процессами ядро предоставляет виртуальные узлы `ctl` и `status`. MountyOS размещает их под `/sys/proc/{pid}/`. Через них предполагается запрашивать завершение, менять приоритет и ждать окончания процесса.
+The design exposes virtual `ctl` and `status` nodes under `/sys/proc/{pid}/`. They let callers request termination, change priority and wait for a process to exit.
 
-**Предложение.** Возвращать из `spawn` пару `(pid, child_ns)`. Второй результат даёт родителю право менять живое NS непосредственного ребёнка. Закрытие дескриптора снимает это полномочие. Отзыв общего источника от такого дескриптора не зависит. Точная форма результата пока не закреплена в ABI.
+**Proposal** · Have `spawn` return `(pid, child_ns)`. The second value lets the parent modify its immediate child's live namespace. Closing the handle releases that authority. Revocation at a shared source works independently of this handle. The exact return type remains open.
 
-### Сервисы
+### Services
 
-Процесс регистрирует ветку через `serve`. Ядро маршрутизирует запросы `open`, `read`, `write`, `stat` и `close` обработчику. Идентификатор открытого объекта позволяет сервису различать клиентов даже при совпадении числовых fd в разных процессах.
+A process registers a subtree through `serve`. The kernel routes `open`, `read`, `write`, `stat` and `close` requests to the handler. An open-object ID lets the service distinguish clients even when their numeric file descriptors match.
 
-До фиксации протокола нужно определить идентификаторы параллельных запросов, формат ответов, отмену, ошибки при остановке демона и обработку каталогов. Для сервисов с побочными эффектами требуется отдельная семантика `W_RAM`. Копирование байтов само по себе не изолирует действие команды или открытие соединения.
+The protocol still needs request IDs for concurrent operations, response formats, cancellation rules, error behavior when a daemon stops and directory handling. Services with side effects require separate `W_RAM` semantics. Copying bytes alone cannot isolate the effects of commands or opening connections.
 
-## 7. Реализация и границы репозитория
+## 7. Repository layout and implementation
 
-| Путь в репозитории | Содержимое |
+| Repository path | Contents |
 | --- | --- |
-| `kernel/src/` | Основная логика ядра на Rust с `no_std` |
-| `kernel/hal/` и `kernel/arch/` | Аппаратная абстракция, низкоуровневый C и ассемблер |
-| `abi/` | Общие определения системных вызовов, структур, ошибок и протокола сервисов |
-| `userspace/` | Компоненты дистрибутива на Rust |
+| `kernel/src/` | Core kernel logic in `no_std` Rust |
+| `kernel/hal/` and `kernel/arch/` | Hardware abstraction, low-level C and assembly |
+| `abi/` | Shared definitions for system calls, structures, errors and service protocols |
+| `userspace/` | Distribution components in Rust |
 
-Граница с C и ASM требует проверки контрактов памяти и вызовов. Блоки `unsafe` следует сосредоточить в низкоуровневых обёртках. Ядро собирается независимо от исходников дистрибутива. Обе стороны используют общий ABI.
+Code at the C and assembly boundary must validate memory and calling conventions. Keep `unsafe` blocks in low-level wrappers. The kernel builds independently of the distribution sources. Both sides use the same ABI.
 
-## 8. Что решить до фиксации ABI
+## 8. Decisions before freezing the ABI
 
-1. Как отличить локальное снятие монтирования от изменения общего источника, атомарно опубликовать новые правила и обработать повторную выдачу доступа.
-2. Как передать терминал, каналы и дескрипторы в `spawn`, создать первое NS при загрузке и ограничить память, процессорное время и количество процессов.
-3. Как выразить создание файлов и каталогов, позиционирование, атомарную замену ветки и ожидание нескольких событий.
-4. Как предоставлять драйверам прерывания, MMIO и DMA с нужными границами доступа.
-5. Какие архитектуры и загрузчики поддержать после первого запуска на x86_64 с Limine. Зафиксировать формат пользовательских образов и двоичное соглашение о вызовах.
+1. Distinguish local unmounts from changes to shared sources. Define how to publish new rules atomically and restore access after revocation.
+2. Specify how `spawn` passes terminals, channels and descriptors, how to set up the first namespace at boot and how to limit memory, CPU time and process counts.
+3. Define file and directory creation, seeking, atomic subtree replacement and waiting for multiple events.
+4. Define how drivers receive access to interrupts, MMIO and DMA within their assigned limits.
+5. Choose which architectures and bootloaders to support after x86_64 with Limine. Specify the executable format and binary calling convention.
 
-## 9. Проверки реализации
+## 9. Implementation checks
 
-- Попытка получить `W_WRITE` из `W_READ` завершается с `EACCES`. Запись через новый `W_RAM` оставляет оригинал без изменений.
-- Удаление и повторное создание файла поверх whiteout не меняют скрытый оригинал.
-- Маска в одном клоне не скрывает файл в соседнем клоне. Отзыв общего источника закрывает оба зависимых пути.
-- Новый NS с переименованной веткой подчиняется тем же ограничениям, что и исходное монтирование.
-- После завершения родителя общий RAM-слой живёт, пока его удерживает ребёнок. После освобождения последней ссылки память возвращается ядру.
-- Исполняемый файл запускается в пустом NS без автоматической выдачи `/self`, файлов родителя или его сервисов.
+- Requesting `W_WRITE` from `W_READ` returns `EACCES`. Writes to a fresh `W_RAM` layer leave the original intact.
+- Deleting and recreating a file over a whiteout leaves the hidden original unchanged.
+- A mask in one clone leaves the file visible in a sibling clone. Revoking the shared source closes both dependent paths.
+- A renamed mount in a new namespace follows the same restrictions as the original.
+- A shared RAM layer survives the parent's exit while the child holds a reference. Releasing the last reference returns the memory to the kernel.
+- An executable can start in an empty namespace without automatically receiving `/self`, the parent's files or its services.
