@@ -10,8 +10,9 @@ use libmounty::{
     io::{self, Fd, Ns},
     sys, MountMode,
 };
+use libmpm::resolve::{resolve_abs_into, OsProbe, PathBuf};
 
-const SHELL_PATH: &str = "/apps/sh";
+const SHELL_APP: &str = "/apps/sh";
 
 struct StackBuf<const N: usize> {
     bytes: [u8; N],
@@ -101,18 +102,43 @@ fn wait_pid(pid: u64, out: &mut [u8]) -> usize {
 }
 
 fn run_shell(stdout: &mut Fd, stdin: &Fd) {
+    let mut bin = PathBuf::<128>::new();
+    let is_app = match resolve_abs_into(&mut OsProbe, SHELL_APP, &mut bin) {
+        Ok(is_app) => is_app,
+        Err(_) => {
+            let _ = writeln!(stdout, "[init] failed to resolve {SHELL_APP}");
+            let _ = writeln!(stdout, "[init] press any key to retry");
+            let mut b = [0u8; 1];
+            let _ = stdin.read(&mut b);
+            return;
+        }
+    };
     let Ok(sh_ns) = Ns::clone_self() else {
-        let _ = writeln!(stdout, "[init] failed to clone namespace for {SHELL_PATH}");
+        let _ = writeln!(stdout, "[init] failed to clone namespace for {SHELL_APP}");
         let _ = writeln!(stdout, "[init] press any key to retry");
         let mut b = [0u8; 1];
         let _ = stdin.read(&mut b);
         return;
     };
     let _ = sh_ns.unmount("/cons");
-    let pid = match sys::spawn(SHELL_PATH, sh_ns.id(), &[]) {
+    if is_app {
+        let mut self_dir = StackBuf::<64>::new();
+        if write!(self_dir, "/ns/{}/self", sh_ns.id()).is_ok() {
+            match sys::mkdir(self_dir.as_str()) {
+                Ok(()) | Err(abi::EEXIST) => {
+                    let mut base_dir = StackBuf::<128>::new();
+                    if write!(base_dir, "{SHELL_APP}/base").is_ok() {
+                        let _ = sh_ns.mount(base_dir.as_str(), "/self/base", MountMode::Read);
+                    }
+                }
+                Err(_) => (),
+            }
+        }
+    }
+    let pid = match sys::spawn(bin.as_str(), sh_ns.id(), &[]) {
         Ok(pid) => pid,
         Err(err) => {
-            let _ = writeln!(stdout, "[init] failed to spawn {SHELL_PATH} ({err})");
+            let _ = writeln!(stdout, "[init] failed to spawn {SHELL_APP} ({err})");
             let _ = writeln!(stdout, "[init] press any key to retry");
             let mut b = [0u8; 1];
             let _ = stdin.read(&mut b);
@@ -126,7 +152,7 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd) {
     let reason = core::str::from_utf8(&status[..n])
         .unwrap_or("unknown")
         .trim_end();
-    let _ = writeln!(stdout, "[init] {SHELL_PATH} (pid {pid}) stopped: {reason}");
+    let _ = writeln!(stdout, "[init] {SHELL_APP} (pid {pid}) stopped: {reason}");
     let orphans = count_adopted_orphans();
     if orphans > 0 {
         let _ = writeln!(stdout, "[init] supervising {orphans} adopted orphan(s)");
@@ -160,7 +186,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut scratch = [0u8; 64];
     loop {
-        if sys::stat(SHELL_PATH).is_ok() {
+        if sys::stat(SHELL_APP).is_ok() {
             run_shell(&mut stdout, &stdin);
         } else {
             // No shell installed yet: sleep on console input while PID 1 stays alive.

@@ -31,10 +31,11 @@ Read the design specifications before making architectural or ABI changes:
 | `kernel/src/user.rs` | Ring 3 process loader, task queue with `hlt` idle, IRQ1/IRQ4 handling, boot probes, initramfs unpack and persistent PID 1 launch | `GPL-3.0-only` |
 | `kernel/src/syscall.rs`, `kernel/src/syscall/service.rs` | Syscall dispatcher (17 calls), blocking `/cons` & `/proc/.../wait` reads, and userspace `serve` hub/mailboxes | `GPL-3.0-only` |
 | `userspace/libs/libmounty/` | Freestanding userspace library: syscall wrappers, RAII `Fd`/`Ns`, `/io/stdin` & `/io/stdout`, `Args`, `mmap`-backed `Heap` | `MIT` |
-| `userspace/init/main.rs` | Persistent PID 1 supervisor (creates initial dirs, mounts `/io/stdin` & `/io/stdout`, supervises `/apps/sh`, adopts orphans) | `GPL-3.0-only` |
-| `userspace/shell/` | Interactive non-POSIX shell (`/apps/sh`): `main.rs` runtime + cursor line editor, `lang/` (`#![forbid(unsafe_code)]` lexer/AST/parser/eval/builtins) | `GPL-3.0-only` |
-| `userspace/utils/echo.rs` | Minimal external utility (`/apps/echo`) | `GPL-3.0-only` |
-| `tests/` | Host unit tests (`vfs.rs`, `elf.rs`, `tar.rs`, `libmounty.rs`, `shell.rs`, `terminal.rs`), Ring 3 probe (`ring3.rs`), QEMU boot harness (`boot.py`) | `GPL-3.0-only` |
+| `userspace/libs/libmpm/` | App & executable launcher (`#![forbid(unsafe_code)]` resolve/run): supports both `/apps/echo` (dir -> `base/main`, `/self/base`) and direct `/apps/echo/base/main` | `MIT` |
+| `userspace/init/main.rs` | Persistent PID 1 supervisor (creates initial dirs, mounts `/io/stdin` & `/io/stdout`, supervises `/apps/sh` via `libmpm`, adopts orphans) | `GPL-3.0-only` |
+| `userspace/shell/` | Interactive non-POSIX shell (`/apps/sh/base/main`): `main.rs` runtime + cursor line editor, `lang/` (`#![forbid(unsafe_code)]` lexer/AST/parser/eval/builtins) | `GPL-3.0-only` |
+| `userspace/utils/echo.rs` | Minimal external utility (`/apps/echo/base/main`) | `GPL-3.0-only` |
+| `tests/` | Host unit tests (`vfs.rs`, `elf.rs`, `tar.rs`, `libmounty.rs`, `libmpm.rs`, `shell.rs`, `terminal.rs`), Ring 3 probe (`ring3.rs`), QEMU boot harness (`boot.py`) | `GPL-3.0-only` |
 
 ## Build and Verification
 
@@ -47,6 +48,7 @@ make test-vfs
 make test-elf
 make test-tar
 make test-libmounty
+make test-libmpm
 make test-shell-lang
 rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests && build/terminal-tests
 ```

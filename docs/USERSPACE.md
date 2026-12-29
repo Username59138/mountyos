@@ -8,8 +8,9 @@ MountyOS builds each process's environment from the VFS subtrees available to it
 
 Currently implemented userspace components:
 - [libmounty](../userspace/libs/libmounty/) (`MIT`): freestanding Rust wrappers for all 17 syscalls, RAII `Fd`/`Ns`, `/io/stdin` & `/io/stdout` helpers, NUL-separated `Args` and an optional `mmap`-backed `Heap` allocator.
-- [init](../userspace/init/main.rs): persistent PID 1 that creates `/apps`, `/cfg`, `/srv`, `/users`, `/tmp` and `/io`, mounts `/cons` at `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`), supervises `/apps/sh` via `/proc/sys/<pid>/wait` and adopts orphaned processes.
-- [shell](../userspace/shell/) (`/apps/sh`): interactive non-POSIX expression shell with variables, f-strings (`f"Hello, {x}!"`), `def` functions, `if`/`else`, `for`/`while`/`loop`, `/apps/...(...)` calls, `output="exit-code"|"text"|"both"`, `clear()`, cursor editing and command history, plus `/apps/echo` ([echo.rs](../userspace/utils/echo.rs)).
+- [libmpm](../userspace/libs/libmpm/) (`MIT`): resolves and launches both direct executables (e.g. `/apps/echo/base/main`) and application directories (e.g. `/apps/echo` -> `/apps/echo/base/main`, mounting `/self/base` read-only and reading optional `base/manifest` `entry`).
+- [init](../userspace/init/main.rs): persistent PID 1 that creates `/apps`, `/cfg`, `/srv`, `/users`, `/tmp` and `/io`, mounts `/cons` at `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`), supervises `/apps/sh` via `libmpm` and `/proc/sys/<pid>/wait`, and adopts orphaned processes.
+- [shell](../userspace/shell/) (`/apps/sh/base/main`): interactive non-POSIX expression shell with variables, f-strings (`f"Hello, {x}!"`), `def` functions, `if`/`else`, `for`/`while`/`loop`, `/apps/...(...)` calls via `libmpm`, `output="exit-code"|"text"|"both"`, `clear()`, cursor editing and command history, plus `/apps/echo/base/main` ([echo.rs](../userspace/utils/echo.rs)).
 
 User accounts, `login`, `userd`, `mpm`/`mpmd` and the remaining distribution components below are planned.
 

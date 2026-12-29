@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libmpm"
+version = "0.0.1"
+dependencies = [
+ "libmounty",
+]
+
+[[package]]
 name = "mounty-abi"
 version = "0.0.1"
 

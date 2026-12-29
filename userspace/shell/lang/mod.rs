@@ -67,6 +67,7 @@ pub trait Host {
     fn ps(&mut self) -> Result<String, String>;
     fn kill(&mut self, pid: u64) -> Result<(), String>;
     fn prio(&mut self, pid: u64, level: u8) -> Result<(), String>;
+    fn resolve_command(&mut self, name: &str, dirs: &[String]) -> Option<String>;
     fn exec(
         &mut self,
         path: &str,
@@ -558,32 +559,16 @@ impl<H: Host> Shell<H> {
 
     fn find_in_path(&mut self, name: &str) -> Option<String> {
         let dirs = match self.get_var("path") {
-            Some(Value::List(items)) => items,
+            Some(Value::List(items)) => items
+                .into_iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
             _ => return None,
         };
-        for item in dirs {
-            let Value::Str(dir) = item else { continue };
-            let base = dir.trim_end_matches('/');
-            for candidate in [
-                if base.is_empty() {
-                    format!("/{name}")
-                } else {
-                    format!("{base}/{name}")
-                },
-                if base.is_empty() {
-                    format!("/{name}/base/main")
-                } else {
-                    format!("{base}/{name}/base/main")
-                },
-            ] {
-                if let Ok(st) = self.host.stat(&candidate) {
-                    if !st.is_dir {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-        None
+        self.host.resolve_command(name, &dirs)
     }
 
     fn parse_exec_options(

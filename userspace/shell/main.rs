@@ -12,24 +12,21 @@ use core::fmt::Write as _;
 use lang::{ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo};
 use libmounty::{
     abi,
-    io::{self, Fd, Ns},
+    io::{self, Fd},
     sys, Heap, MountMode,
 };
+use libmpm::{self, OutputMode as MpmOutput, RunOptions};
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
 
 struct OsHost {
     stdout: Fd,
-    capture_seq: u64,
 }
 
 impl OsHost {
     fn new(stdout: Fd) -> Self {
-        Self {
-            stdout,
-            capture_seq: 0,
-        }
+        Self { stdout }
     }
 
     fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
@@ -43,22 +40,6 @@ impl OsHost {
             out.extend_from_slice(&buf[..n]);
         }
         Ok(out)
-    }
-
-    fn wait_status(pid: u64) -> i64 {
-        let path = format!("/proc/sys/{pid}/wait");
-        let Ok(fd) = Fd::open(&path, false) else {
-            return -1;
-        };
-        let Ok(bytes) = Self::read_fd_all(&fd) else {
-            return -1;
-        };
-        let text = core::str::from_utf8(&bytes).unwrap_or("").trim();
-        if let Some(rest) = text.strip_prefix("exit ") {
-            rest.parse::<i64>().unwrap_or(-1)
-        } else {
-            -1
-        }
     }
 }
 
@@ -205,100 +186,39 @@ impl Host for OsHost {
         fd.write_all(&bytes).map_err(|e| fmt_err("write", e))
     }
 
+    fn resolve_command(&mut self, name: &str, dirs: &[String]) -> Option<String> {
+        let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let resolved = libmpm::resolve(&mut libmpm::OsProbe, name, &dir_refs).ok()?;
+        Some(match resolved {
+            libmpm::Resolved::App { app_dir, .. } => app_dir,
+            libmpm::Resolved::File(path) => path,
+        })
+    }
+
     fn exec(
         &mut self,
         path: &str,
         args: &[String],
         opts: &ExecOptions,
     ) -> Result<ExecResult, String> {
-        let capture = matches!(opts.output, OutputMode::Text | OutputMode::Both);
-        let needs_io_edit = capture || opts.stdin.is_some() || opts.stdout.is_some();
-        let custom_ns = opts.ns.filter(|&id| id != abi::NS_SELF);
-        if custom_ns.is_some() && needs_io_edit {
-            return Err(String::from(
-                "cannot capture or redirect stdin/stdout on a custom ns; mount /io/* in that ns or use output=\"exit-code\"/\"stream\"",
-            ));
-        }
-
-        let mut capture_path: Option<String> = None;
-        let owned_ns = if custom_ns.is_none() {
-            Some(Ns::clone_self().map_err(|e| fmt_err("ns_clone", e))?)
-        } else {
-            None
+        let output = match opts.output {
+            OutputMode::Stream => MpmOutput::Stream,
+            OutputMode::Text => MpmOutput::Text,
+            OutputMode::ExitCode => MpmOutput::ExitCode,
+            OutputMode::Both => MpmOutput::Both,
         };
-        let target_ns = custom_ns.unwrap_or_else(|| owned_ns.as_ref().expect("cloned ns").id());
-
-        if let Some(stdin_src) = &opts.stdin {
-            let _ = sys::unmount(target_ns, io::STDIN_PATH);
-            sys::mount(target_ns, stdin_src, io::STDIN_PATH, MountMode::Read)
-                .map_err(|e| fmt_err("mount stdin", e))?;
-        }
-
-        if let Some(stdout_dst) = &opts.stdout {
-            let _ = sys::remove(stdout_dst);
-            let _ = Fd::open(stdout_dst, true).map_err(|e| fmt_err("create stdout", e))?;
-            let _ = sys::unmount(target_ns, io::STDOUT_PATH);
-            sys::mount(target_ns, stdout_dst, io::STDOUT_PATH, MountMode::Write)
-                .map_err(|e| fmt_err("mount stdout", e))?;
-        } else if capture {
-            self.capture_seq += 1;
-            let tmp = format!("/tmp/.sh_out_{}", self.capture_seq);
-            let _ = sys::remove(&tmp);
-            let _ = Fd::open(&tmp, true).map_err(|e| fmt_err("create capture", e))?;
-            let _ = sys::unmount(target_ns, io::STDOUT_PATH);
-            if let Err(e) = sys::mount(target_ns, &tmp, io::STDOUT_PATH, MountMode::Write) {
-                let _ = sys::remove(&tmp);
-                return Err(fmt_err("mount capture", e));
-            }
-            capture_path = Some(tmp);
-        }
-
-        let mut arg_bytes = Vec::new();
-        for arg in args {
-            if arg.as_bytes().contains(&0) {
-                if let Some(tmp) = &capture_path {
-                    let _ = sys::remove(tmp);
-                }
-                return Err(String::from("argument contains NUL byte"));
-            }
-            arg_bytes.extend_from_slice(arg.as_bytes());
-            arg_bytes.push(0);
-        }
-        if arg_bytes.len() > 4096 {
-            if let Some(tmp) = &capture_path {
-                let _ = sys::remove(tmp);
-            }
-            return Err(String::from("arguments exceed 4096 bytes"));
-        }
-
-        let spawn_res = sys::spawn(path, target_ns, &arg_bytes);
-        drop(owned_ns);
-        let pid = match spawn_res {
-            Ok(pid) => pid,
-            Err(e) => {
-                if let Some(tmp) = &capture_path {
-                    let _ = sys::remove(tmp);
-                }
-                return Err(fmt_err("spawn", e));
-            }
+        let run_opts = RunOptions {
+            search_dirs: &["/apps"],
+            output,
+            ns: opts.ns,
+            stdin: opts.stdin.as_deref(),
+            stdout: opts.stdout.as_deref(),
         };
-
-        let code = Self::wait_status(pid);
-        let text = if let Some(tmp) = capture_path {
-            let mut content = self.read_file(&tmp).unwrap_or_default();
-            let _ = sys::remove(&tmp);
-            if content.ends_with('\n') {
-                content.pop();
-                if content.ends_with('\r') {
-                    content.pop();
-                }
-            }
-            content
-        } else {
-            String::new()
-        };
-
-        Ok(ExecResult { code, text })
+        let res = libmpm::run(path, args, &run_opts)?;
+        Ok(ExecResult {
+            code: res.code,
+            text: res.text,
+        })
     }
 
     fn exit(&mut self, code: i32) {

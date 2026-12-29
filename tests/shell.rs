@@ -132,6 +132,17 @@ impl Host for MockHost {
         Ok(())
     }
 
+    fn resolve_command(&mut self, name: &str, dirs: &[String]) -> Option<String> {
+        for dir in dirs {
+            let base = dir.trim_end_matches('/');
+            let candidate = format!("{base}/{name}");
+            if self.files.contains_key(&candidate) || self.dirs.contains(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     fn exec(
         &mut self,
         path: &str,

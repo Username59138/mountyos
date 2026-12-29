@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT
+//! Launch direct executables or app directories via MountyOS namespaces.
+#![forbid(unsafe_code)]
+
+use crate::resolve::{resolve, Error, OsProbe, Resolved};
+use alloc::{format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
+use libmounty::{
+    abi,
+    io::{self, Fd, Ns},
+    sys, MountMode,
+};
+
+static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Stream,
+    Text,
+    ExitCode,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions<'a> {
+    pub search_dirs: &'a [&'a str],
+    pub output: OutputMode,
+    pub ns: Option<u64>,
+    pub stdin: Option<&'a str>,
+    pub stdout: Option<&'a str>,
+}
+
+impl Default for RunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            search_dirs: &["/apps"],
+            output: OutputMode::Stream,
+            ns: None,
+            stdin: None,
+            stdout: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    pub pid: u64,
+    pub code: i64,
+    pub text: String,
+}
+
+fn fmt_err(op: &str, code: isize) -> String {
+    let name = match code {
+        abi::ENOENT => "ENOENT",
+        abi::EIO => "EIO",
+        abi::EBADF => "EBADF",
+        abi::EAGAIN => "EAGAIN",
+        abi::ENOMEM => "ENOMEM",
+        abi::EACCES => "EACCES",
+        abi::EFAULT => "EFAULT",
+        abi::EBUSY => "EBUSY",
+        abi::EEXIST => "EEXIST",
+        abi::EISDIR => "EISDIR",
+        abi::EINVAL => "EINVAL",
+        abi::EMFILE => "EMFILE",
+        abi::EPIPE => "EPIPE",
+        abi::ENOSYS => "ENOSYS",
+        abi::ENOTEMPTY => "ENOTEMPTY",
+        _ => "ERR",
+    };
+    format!("{op}: {name} ({code})")
+}
+
+fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let n = fd.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn wait_status(pid: u64) -> i64 {
+    let path = format!("/proc/sys/{pid}/wait");
+    let Ok(fd) = Fd::open(&path, false) else {
+        return -1;
+    };
+    let Ok(bytes) = read_fd_all(&fd) else {
+        return -1;
+    };
+    let text = core::str::from_utf8(&bytes).unwrap_or("").trim();
+    if let Some(rest) = text.strip_prefix("exit ") {
+        rest.parse::<i64>().unwrap_or(-1)
+    } else {
+        -1
+    }
+}
+
+fn prepare_self_base(ns_id: u64, base_dir: &str) {
+    let self_dir = format!("/ns/{ns_id}/self");
+    match sys::mkdir(&self_dir) {
+        Ok(()) | Err(abi::EEXIST) => (),
+        Err(_) => return,
+    }
+    let _ = sys::unmount(ns_id, "/self/base");
+    let _ = sys::mount(ns_id, base_dir, "/self/base", MountMode::Read);
+}
+
+/// Resolve `target` (direct binary path, `/apps/<Name>`, or short name) and run it.
+pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunResult, String> {
+    let resolved = resolve(&mut OsProbe, target, opts.search_dirs).map_err(|err| match err {
+        Error::NotFound => format!("not found: {target}"),
+        Error::InvalidApp => format!("invalid app (missing base/main): {target}"),
+        Error::InvalidManifest => format!("invalid app manifest: {target}"),
+        Error::BufferTooSmall => format!("path too long: {target}"),
+    })?;
+
+    let capture = matches!(opts.output, OutputMode::Text | OutputMode::Both);
+    let needs_io_edit = capture || opts.stdin.is_some() || opts.stdout.is_some();
+    let custom_ns = opts.ns.filter(|&id| id != abi::NS_SELF);
+    if custom_ns.is_some() && needs_io_edit {
+        return Err(String::from(
+            "cannot capture or redirect stdin/stdout on a custom ns; mount /io/* in that ns or use output=\"exit-code\"/\"stream\"",
+        ));
+    }
+
+    let mut capture_path: Option<String> = None;
+    let owned_ns = if custom_ns.is_none() {
+        Some(Ns::clone_self().map_err(|e| fmt_err("ns_clone", e))?)
+    } else {
+        None
+    };
+    let target_ns = custom_ns.unwrap_or_else(|| owned_ns.as_ref().expect("cloned ns").id());
+
+    if custom_ns.is_none() {
+        if let Resolved::App { base_dir, .. } = &resolved {
+            prepare_self_base(target_ns, base_dir);
+        }
+    }
+
+    if let Some(stdin_src) = opts.stdin {
+        let _ = sys::unmount(target_ns, io::STDIN_PATH);
+        sys::mount(target_ns, stdin_src, io::STDIN_PATH, MountMode::Read)
+            .map_err(|e| fmt_err("mount stdin", e))?;
+    }
+
+    if let Some(stdout_dst) = opts.stdout {
+        let _ = sys::remove(stdout_dst);
+        let _ = Fd::open(stdout_dst, true).map_err(|e| fmt_err("create stdout", e))?;
+        let _ = sys::unmount(target_ns, io::STDOUT_PATH);
+        sys::mount(target_ns, stdout_dst, io::STDOUT_PATH, MountMode::Write)
+            .map_err(|e| fmt_err("mount stdout", e))?;
+    } else if capture {
+        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let tmp = format!("/tmp/.mpm_out_{seq}");
+        let _ = sys::remove(&tmp);
+        let _ = Fd::open(&tmp, true).map_err(|e| fmt_err("create capture", e))?;
+        let _ = sys::unmount(target_ns, io::STDOUT_PATH);
+        if let Err(e) = sys::mount(target_ns, &tmp, io::STDOUT_PATH, MountMode::Write) {
+            let _ = sys::remove(&tmp);
+            return Err(fmt_err("mount capture", e));
+        }
+        capture_path = Some(tmp);
+    }
+
+    let mut arg_bytes = Vec::new();
+    for arg in args {
+        if arg.as_bytes().contains(&0) {
+            if let Some(tmp) = &capture_path {
+                let _ = sys::remove(tmp);
+            }
+            return Err(String::from("argument contains NUL byte"));
+        }
+        arg_bytes.extend_from_slice(arg.as_bytes());
+        arg_bytes.push(0);
+    }
+    if arg_bytes.len() > 4096 {
+        if let Some(tmp) = &capture_path {
+            let _ = sys::remove(tmp);
+        }
+        return Err(String::from("arguments exceed 4096 bytes"));
+    }
+
+    let spawn_res = sys::spawn(resolved.binary(), target_ns, &arg_bytes);
+    drop(owned_ns);
+    let pid = match spawn_res {
+        Ok(pid) => pid,
+        Err(e) => {
+            if let Some(tmp) = &capture_path {
+                let _ = sys::remove(tmp);
+            }
+            return Err(fmt_err("spawn", e));
+        }
+    };
+
+    let code = wait_status(pid);
+    let text = if let Some(tmp) = capture_path {
+        let raw = Fd::open(&tmp, false)
+            .and_then(|fd| read_fd_all(&fd))
+            .unwrap_or_default();
+        let _ = sys::remove(&tmp);
+        let mut content = String::from_utf8_lossy(&raw).into_owned();
+        if content.ends_with('\n') {
+            content.pop();
+            if content.ends_with('\r') {
+                content.pop();
+            }
+        }
+        content
+    } else {
+        String::new()
+    };
+
+    Ok(RunResult { pid, code, text })
+}
