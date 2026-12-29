@@ -16,6 +16,7 @@ mod mm;
 mod sched;
 mod sync;
 mod syscall;
+#[cfg(not(feature = "tty-echo"))]
 mod tar;
 mod user;
 mod vfs;
@@ -58,11 +59,13 @@ pub extern "C" fn kernel_main() -> ! {
     if cfg!(feature = "panic-test") {
         panic!("intentional boot test");
     }
-    println!("MOUNTY_BOOT_OK");
     #[cfg(feature = "tty-echo")]
-    console::echo();
+    {
+        println!("MOUNTY_BOOT_OK");
+        console::echo();
+    }
     #[cfg(not(feature = "tty-echo"))]
-    sched::idle()
+    user::launch_init(&bootstrap_ns)
 }
 
 #[panic_handler]

@@ -114,13 +114,6 @@ fn wait() {
     unsafe { hal::wait_interrupt() }
 }
 
-#[cfg(not(feature = "tty-echo"))]
-pub fn idle() -> ! {
-    loop {
-        wait();
-    }
-}
-
 // Neither probe yields. Each must see the other start before it can return.
 // A cooperative scheduler would stall, which the QEMU deadline detects.
 static STARTED: AtomicUsize = AtomicUsize::new(0);

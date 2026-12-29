@@ -3,6 +3,7 @@
 use core::fmt;
 
 extern "C" {
+    #[cfg(not(feature = "tty-echo"))]
     fn boot_module(size: *mut usize) -> *const u8;
     fn boot_supported() -> bool;
     fn serial_init();
@@ -22,6 +23,7 @@ pub fn init() -> bool {
     }
 }
 
+#[cfg(not(feature = "tty-echo"))]
 pub fn initial_image() -> Option<&'static [u8]> {
     let mut len = 0;
     // SAFETY: Limine maps modules in the direct map. Frames::from_boot

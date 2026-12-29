@@ -94,11 +94,14 @@ def main():
             "[ok] Memory: anonymous, shared, CoW and mapping revocation verified",
             "[ok] Services: open, stat, read, write, close and shared buffer verified",
             "[ok] Console: /cons stdin/stdout mounts verified",
-            "[ok] initramfs: unpacked ",
-            "[ok] init: boot module ran as PID 1 and exited with status 0",
             "[ok] Growth: 21 tasks, 48 FDs, 48 namespaces, 49 mappings and 21 services",
             "[ok] User faults: privilege, supervisor, RX, NX, guard and timeout verified",
         ])
+        if not args.panic and not args.echo:
+            markers.extend([
+                "[ok] initramfs: unpacked ",
+                "[ok] init: PID 1 running",
+            ])
         if args.ram=="16M":
             markers.append("[ok] Large mmap: ENOMEM and recovery verified")
         elif args.ram in ("64M","256M","1G"):

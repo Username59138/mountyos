@@ -284,7 +284,6 @@ pub fn init(ns: &Namespace) {
     );
     console::ok();
     println!("User faults: privilege, supervisor, RX, NX, guard and timeout verified");
-    boot_init(ns);
 }
 
 fn exercise(ns: &Namespace) {
@@ -359,6 +358,7 @@ fn exercise(ns: &Namespace) {
     }
 }
 
+#[cfg(not(feature = "tty-echo"))]
 fn ensure_parents(ns: &Namespace, path: &str) {
     for (i, _) in path.match_indices('/') {
         if i == 0 {
@@ -371,6 +371,7 @@ fn ensure_parents(ns: &Namespace, path: &str) {
     }
 }
 
+#[cfg(not(feature = "tty-echo"))]
 fn unpack_initramfs(ns: &Namespace, archive: &[u8]) -> usize {
     let entries = crate::tar::parse(archive).expect("invalid initramfs archive");
     let count = entries.len();
@@ -396,7 +397,8 @@ fn unpack_initramfs(ns: &Namespace, archive: &[u8]) -> usize {
     count
 }
 
-fn boot_init(ns: &Namespace) {
+#[cfg(not(feature = "tty-echo"))]
+pub fn launch_init(ns: &Namespace) -> ! {
     let archive = hal::initial_image().expect("missing or invalid initramfs module");
     let sys = vfs::Group::new();
     ns.create("/proc", Kind::Dir).unwrap();
@@ -410,9 +412,8 @@ fn boot_init(ns: &Namespace) {
         tasks.spawn(0, &sys, ns, ns.bind(0).unwrap(), "/init", &[]),
         Ok(1)
     );
-    assert_eq!(tasks.drain(None, |_, _| {}), Stop::Exit(0));
-    console::ok();
-    println!("init: boot module ran as PID 1 and exited with status 0");
+    let stop = tasks.drain(None, |_, _| {});
+    panic!("PID 1 stopped unexpectedly: {stop:?}");
 }
 
 fn exercise_processes(source: &Namespace) {
