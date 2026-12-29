@@ -4,8 +4,7 @@
 use crate::{console, hal, interrupts::Frame, mm, sync::IrqCell};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-const WORKERS: usize = 8;
-const SLOTS: usize = WORKERS + 1;
+use alloc::vec::Vec;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -22,14 +21,14 @@ const EMPTY: Thread = Thread {
 };
 
 struct Scheduler {
-    threads: [Thread; SLOTS],
+    threads: Vec<Thread>,
     current: usize,
     retired: Option<usize>,
     preemptions: u64,
 }
 
 static SCHED: IrqCell<Scheduler> = IrqCell::new(Scheduler {
-    threads: [EMPTY; SLOTS],
+    threads: Vec::new(),
     current: 0,
     retired: None,
     preemptions: 0,
@@ -37,8 +36,16 @@ static SCHED: IrqCell<Scheduler> = IrqCell::new(Scheduler {
 
 pub fn spawn(entry: fn()) -> Option<usize> {
     SCHED.with(|s| {
-        let id = (1..SLOTS).find(|&i| s.threads[i].top == 0)?;
+        let id = (1..s.threads.len())
+            .find(|&i| s.threads[i].top == 0)
+            .unwrap_or(s.threads.len().max(1));
+        if id >= s.threads.len() {
+            s.threads.try_reserve(id + 1 - s.threads.len()).ok()?;
+        }
         let top = mm::stack(id)?;
+        if id >= s.threads.len() {
+            s.threads.resize(id + 1, EMPTY);
+        }
         // SAFETY: this new stack is private and not runnable yet.
         let frame = unsafe { Frame::start(top, trampoline) };
         s.threads[id] = Thread {
@@ -68,6 +75,9 @@ pub fn switch(frame: *mut Frame, exit: bool) -> *mut Frame {
         tick();
     }
     SCHED.with(|s| {
+        if s.threads.is_empty() {
+            return frame;
+        }
         let current = s.current;
         if let Some(id) = s.retired.take() {
             assert_ne!(id, current);
@@ -82,15 +92,20 @@ pub fn switch(frame: *mut Frame, exit: bool) -> *mut Frame {
         } else {
             s.threads[current].frame = frame as usize;
         }
-        let next = (0..WORKERS)
-            .map(|step| (current + step) % WORKERS + 1)
+        let workers = s.threads.len() - 1;
+        let next = (0..workers)
+            .map(|step| (current + step) % workers + 1)
             .find(|&id| s.threads[id].entry.is_some())
             .unwrap_or(0);
         if !exit && current != 0 && current != next {
             s.preemptions += 1;
         }
         s.current = next;
-        s.threads[next].frame as *mut Frame
+        let resume = s.threads[next].frame as *mut Frame;
+        if next == 0 && s.retired.is_none() {
+            s.threads = Vec::new();
+        }
+        resume
     })
 }
 
@@ -126,11 +141,15 @@ pub fn init() {
     let before = mm::free_frames();
     spawn(|| probe(1)).expect("first kernel stack");
     spawn(|| probe(2)).expect("second kernel stack");
+    // Make the run queue grow with live, guarded stacks.
+    for _ in 0..8 {
+        spawn(|| {}).expect("additional kernel stack");
+    }
     // SAFETY: IDT is live and bootstrap IF is still clear.
     unsafe { hal::timer_init() };
     loop {
         wait();
-        if FINISHED.load(Ordering::SeqCst) == 3 && SCHED.with(|s| s.retired.is_none()) {
+        if FINISHED.load(Ordering::SeqCst) == 3 && SCHED.with(|s| s.threads.is_empty()) {
             break;
         }
     }

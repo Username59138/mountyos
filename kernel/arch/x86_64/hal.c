@@ -11,10 +11,23 @@ REQUEST(".limine_requests") static volatile struct limine_framebuffer_request sc
     .revision = 0,
     .response = NULL
 };
+REQUEST(".limine_requests") static volatile struct limine_module_request modules = {
+    .id = LIMINE_MODULE_REQUEST
+};
 REQUEST(".limine_requests_end") static volatile LIMINE_REQUESTS_END_MARKER
 
 bool boot_supported(void) {
     return LIMINE_BASE_REVISION_SUPPORTED;
+}
+
+const uint8_t *boot_module(size_t *size) {
+    const struct limine_module_response *response = modules.response;
+    if (!response || !response->module_count || !response->modules) return NULL;
+    const struct limine_file *file = response->modules[0];
+    if (!file || !file->address || file->size > UINTPTR_MAX - (uintptr_t)file->address)
+        return NULL;
+    *size = file->size;
+    return file->address;
 }
 
 enum { COM1 = 0x3f8 };

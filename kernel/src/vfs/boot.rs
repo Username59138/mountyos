@@ -52,23 +52,22 @@ fn exercise() -> Result<()> {
 
     let owner = Namespace::bootstrap();
     fs.mount(&owner, "/dir", "/data", Read)?;
-    let mut child = owner.open("/ns/new")?;
-    let mut id = [0; 2];
-    assert_eq!(child.read(&mut id)?, 2);
-    assert_eq!(&id, b"1\n");
-    child.write(b"mount /data /work 2")?;
-    let mut ctl = owner.open("/ns/1/ctl")?;
-    drop(child);
-    ctl.write(b"restrict /work 0")?;
-    let mut text = [0; 64];
-    let len = owner.open("/ns/1/mounts")?.read(&mut text)?;
-    assert_eq!(&text[..len], b"/\tw=1\n/work\tw=0\n");
-    ctl.write(b"unmount /work")?;
-    drop(ctl);
+    let id = owner.ns_create()?;
+    let child = owner.target(id)?;
+    owner.mount(&child, "/data", "/work", Ram)?;
+    owner.create("/ns/1/cfg", Dir)?;
+    owner.create("/ns/1/cfg/settings", File)?;
+    let mut fd = owner.open("/ns/1/cfg/settings")?;
+    fd.write(b"ok")?;
+    assert_eq!(child.stat("/cfg/settings")?.size, 2);
+    child.restrict("/work")?;
+    assert_eq!(owner.stat("/ns/1/work")?.mode, Read);
+    owner.close_ns(id)?;
+    assert_eq!(fd.write(b"x"), Err(Error::Access));
     assert_eq!(owner.stat("/ns/1"), Err(Error::NotFound));
-    let _clone = owner.open("/ns/clone")?;
-    assert_eq!(owner.open("/ns")?.readdir()?, ["2", "clone", "new", "self"]);
+    owner.ns_clone()?;
+    assert_eq!(owner.open("/ns")?.readdir()?, ["2", "self"]);
     console::ok();
-    println!("/ns: new, clone, ctl and handle lifetime verified");
+    println!("/ns: child paths, cloning and revocation verified");
     Ok(())
 }

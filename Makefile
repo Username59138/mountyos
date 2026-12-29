@@ -30,9 +30,15 @@ $(LIMINE)/.ready: $(ARCHIVE)
 kernel: $(LIMINE)/.ready
 	cargo build --locked --release --workspace --target $(TARGET) $(FEATURES)
 
-image: kernel
+build/init: userspace/init/main.rs abi/src/syscall.rs abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc --edition=2021 --target=$(TARGET) -Cpanic=abort -Cstrip=symbols -Copt-level=s \
+	    -Crelocation-model=static -Ccode-model=small -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 userspace/init/main.rs -o build/init
+
+image: kernel build/init
 	mkdir -p $(ROOT)/boot/limine $(ROOT)/EFI/BOOT
-	cp $(ELF) $(ROOT)/boot/
+	cp $(ELF) build/init $(ROOT)/boot/
 	cp boot/limine.conf $(LIMINE)/limine-bios.sys $(LIMINE)/limine-bios-cd.bin $(LIMINE)/limine-uefi-cd.bin $(ROOT)/boot/limine/
 	cp $(LIMINE)/BOOTX64.EFI $(ROOT)/EFI/BOOT/
 	cp $(LIMINE)/LICENSE $(ROOT)/boot/limine/
@@ -50,6 +56,7 @@ test: image test-vfs test-elf
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
 	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only --ram 64M
+	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only --ram 16M
 
 test-panic:
 	$(MAKE) image FEATURES="--features panic-test" ISO=build/panic.iso

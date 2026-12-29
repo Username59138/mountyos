@@ -5,9 +5,9 @@ A small, Plan 9-inspired operating system built around namespaces and capabiliti
 **0.0.1 · Kernel bring-up** — Limine loads a freestanding x86-64 kernel.
 It manages physical and virtual memory and preempts kernel threads on one CPU.
 The in-memory VFS supports mount namespaces, delegation and copy-on-write.
-The kernel loads a static ELF64 test program into Ring 3 and handles
-`stat` and `exit` through the x86-64 `syscall` instruction. Process creation,
-user scheduling and services are still design work.
+The kernel runs static ELF64 programs in Ring 3, preempts user processes
+and implements the 17 calls in the [draft ABI](docs/KERNEL.md#6-kernel-abi).
+A small [init](userspace/init/main.rs) creates the first distribution directories.
 
 ![MountyOS 0.0.1 booting in QEMU](docs/boot.png)
 
@@ -20,10 +20,10 @@ user scheduling and services are still design work.
   regions above the first MiB. It reserves its bitmap and clears frames on allocation.
 - A new four-level page table keeps the upper-half boot mappings and reserves
   a separate slot for kernel allocations. The kernel tests mapping, translation,
-  rollback and unmapping before initializing its fixed 1 MiB heap.
+  rollback and unmapping before enabling the dynamic kernel heap.
 - The 8259 PIC delivers PIT ticks at about 100 Hz. IRQ0 is the only enabled
-  device interrupt. The round-robin scheduler supports up to eight workers
-  with guarded 64 KiB stacks and a separate idle context.
+  device interrupt. The round-robin scheduler grows its worker table on demand
+  and assigns each worker a guarded 64 KiB stack.
 - The VFS exercises directory listings, file handles, read-only mounts,
   RAM overlays and revocation. After checking that all temporary allocations
   have been freed, the kernel creates the bootstrap namespace with `/ns` mounted.
@@ -33,6 +33,11 @@ user scheduling and services are still design work.
   Separate runs verify that privilege and page faults
   stop the user image and that a spinning image reaches its timer limit.
   The kernel checks for leaked frames and heap allocations afterward.
+- A parent prepares files in a child namespace, starts a spinning child,
+  regains the CPU and removes the child through its process group. A second
+  child exchanges requests and shared pages with a userspace service.
+- After these isolated checks, PID 1 initializes the RAM filesystem and exits.
+  The kernel then idles or enters the optional TTY echo test.
 
 Two test threads each wait for the other to start without yielding. The kernel
 checks their stack contents and verifies that all stack frames were reclaimed
@@ -81,50 +86,44 @@ write. Removing or masking an entry hides it from lookup and directory listings.
 The kernel keeps the origin of each mount and checks it on every operation,
 including reads and writes through existing handles.
 
-This is an internal Rust interface. Data lives on the fixed kernel heap and
-disappears on reset. There is no disk backend or userspace file descriptor
-table yet. See the [kernel specification](docs/KERNEL.md) for the limits of
-this first implementation.
+File data disappears on reset. Small kernel allocations share size-class
+pages. Large allocations receive contiguous virtual address ranges backed
+by individual physical frames. Empty pages return to the physical allocator.
+Process, descriptor, namespace and mapping tables grow with demand.
+The boot tests exercise a mapping larger than 16 MiB and check recovery
+from insufficient memory on a 16 MiB VM.
 
-### Namespace control
+### Namespace and process access
 
-The [virtual filesystem at `/ns`](kernel/src/vfs/nsfs.rs) lists `self` and the
-child namespaces held by the caller. Opening `/ns/new` creates an empty
-namespace. Opening `/ns/clone` copies the current mount table. Both return
-a control handle. Read it for a local ID, then write one command at a time.
+The [namespace directory](kernel/src/vfs/nsfs.rs) lists `self` and the
+caller's child IDs. The entries lead directly into live filesystem trees.
+With the first local ID, a launcher can make `/ns/1/cfg`, create
+`/ns/1/cfg/settings` and start a program that reads `/cfg/settings`.
 
-```rust
-let mut ctl = owner.open("/ns/new")?;
-let a = ctl.bind_namespace()?;
-let b = ctl.bind_namespace()?;
-ctl.write(b"mount /data /work 2")?;
-assert!(a.stat("/work").is_ok());
-assert!(b.stat("/work").is_ok());
-ctl.write(b"unmount /work")?;
-```
+- `ns_create()` allocates an empty RAM root. `ns_clone()` copies the current
+  mount table and preserves source revocation.
+- `spawn` binds to the supplied live namespace. Use `NS_SELF` to share the
+  current table. Each process gets a private list of child IDs.
+- `mount`, `unmount` and `restrict` take a target namespace ID. Closing an ID
+  revokes paths through it. Running children retain their bindings.
 
-This kernel-side example assumes `/data` exists. Both bindings see the mount
-appear and disappear. Use `/ns/self/ctl` to share the caller's live table or
-`/ns/clone` to prepare a separate table. Each binding has its own child IDs.
-
-Each `/ns/<id>` directory provides `ctl`, `mounts` and `status`. Closing the last
-control handle removes the ID. Bound images retain the table until they drop
-their references. A new empty namespace has no control interface unless the
-creator explicitly mounts one.
+Process groups appear as directories. A session can receive `/proc/sys`
+read-only and its own group writable. Each PID exposes `status`, `memory`
+and `priority`. Removing a writable PID directory terminates that process.
+Unmounting a PID hides its path. Applications can implement graceful shutdown
+through their own service protocols.
 
 ## Ring 3 and the draft ABI
 
-The build compiles a separate freestanding ELF with the pinned Rust compiler.
-The boot harness places it in a temporary RAM filesystem and loads it through
-the [ELF parser](kernel/src/elf.rs). Each image has its own lower-half page
-tables and a guarded, non-executable 64 KiB stack. Kernel pages stay
-supervisor-only. The runner executes one user image at a time on the bootstrap
-CPU. It returns to the kernel after exit, a fault or 20 timer ticks.
+Each process has private lower-half page tables, a guarded 64 KiB stack and
+a descriptor table. The user scheduler rotates runnable processes on the
+bootstrap CPU. The system supports anonymous, file and service mappings.
+A server registers a path with `serve` and uses its descriptor to handle
+client operations. The [kernel specification](docs/KERNEL.md#6-kernel-abi)
+describes the wire format, limits and current error behavior.
 
-The [syscall ABI](abi/src/syscall.rs) assigns provisional call numbers.
-`stat` consults the running image's namespace. `exit` returns the status to
-the boot harness. All other calls return `-ENOSYS`. There is no user process
-table, `spawn`, dynamic linker or shell yet.
+This is an experimental single-CPU kernel. It has no persistent
+storage, interactive shell, account manager or dynamic linker.
 
 ## Early TTY
 
@@ -161,8 +160,8 @@ make test-exceptions
 Tests use QEMU software emulation and Python 3.11 or later. Each run has
 a 30-second boot deadline. Adjust the OVMF path for your distribution.
 Run `make test-vfs` for the host-only filesystem tests. They cover all nine
-mount mode combinations, nested mounts, whiteouts, stale handles, revocation
-and shared mount tables with caller-local `/ns` controls.
+mount mode combinations, nested mounts, whiteouts, stale handles, revocation,
+shared mount tables, child namespace paths and process group permissions.
 Run `make test-elf` to check malformed images, segment bounds, entry points
 and page permissions. `make test` runs both suites and the text renderer tests. QEMU checks normal and
 panic boots with and without VGA, plus a serial input round trip. The panic
@@ -176,7 +175,7 @@ unmapped address. Use `make clean` to remove build outputs.
 The kernel provides mechanisms for process isolation. The distribution
 chooses which resources each process sees.
 
-- [Kernel and ABI](docs/KERNEL.md) covers the proposed system calls, mount modes and revocation.
+- [Kernel and ABI](docs/KERNEL.md) covers the system calls, mount modes and revocation.
 - [Userspace](docs/USERSPACE.md) describes services, user profiles and the Mount Package Manager.
 - [Shared ABI](abi/src/lib.rs) defines mount modes and the draft syscall interface.
 

@@ -9,7 +9,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for file in [
         "../tests/ring3.rs",
-        "../tests/ring3.ld",
+        "../abi/user.ld",
         "../abi/src/syscall.rs",
     ] {
         println!("cargo:rerun-if-changed={file}");
@@ -20,11 +20,12 @@ fn main() {
             "--edition=2021",
             "--target=x86_64-unknown-none",
             "-Cpanic=abort",
+            "-Cstrip=symbols",
             "-Copt-level=s",
             "-Crelocation-model=static",
             "-Ccode-model=small",
             "-Clink-arg=--no-pie",
-            "-Clink-arg=-T../tests/ring3.ld",
+            "-Clink-arg=-T../abi/user.ld",
             "-Clink-arg=-zmax-page-size=4096",
             "-o",
         ])

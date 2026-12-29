@@ -7,9 +7,7 @@ use core::ops::Range;
 const PAGE: usize = 4096;
 pub const STACK_TOP: usize = 0x0000_7fff_ffff_f000;
 pub const STACK_SIZE: usize = 16 * PAGE;
-const IMAGE_END: usize = STACK_TOP - STACK_SIZE - PAGE;
-const MAX_PAGES: usize = 4096;
-pub const MAX_FILE: usize = 256 * 1024;
+pub const IMAGE_END: usize = STACK_TOP - STACK_SIZE - PAGE;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -19,7 +17,7 @@ pub enum Error {
     Permissions,
     Overlap,
     Entry,
-    Limit,
+    NoMemory,
 }
 
 #[derive(Debug)]
@@ -46,9 +44,6 @@ fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], Error> {
 }
 
 pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
-    if data.len() > MAX_FILE {
-        return Err(Error::Limit);
-    }
     let h = data.get(..64).ok_or(Error::Bounds)?;
     if &h[..7] != b"\x7fELF\x02\x01\x01"
         || u32::from_le_bytes(field(h, 20)?) != 1
@@ -63,7 +58,7 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
     let entry = usize::from_le_bytes(field(h, 24)?);
     let offset = usize::from_le_bytes(field(h, 32)?);
     let n = u16::from_le_bytes(field(h, 56)?) as usize;
-    if !(1..=64).contains(&n) || offset < 64 {
+    if n == 0 || n == u16::MAX as usize || offset < 64 {
         return Err(Error::Format);
     }
     let table = data
@@ -71,8 +66,7 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
         .and_then(|b| b.get(..n * 56))
         .ok_or(Error::Bounds)?;
     let mut segments: Vec<Segment> = Vec::new();
-    segments.try_reserve_exact(n).map_err(|_| Error::Limit)?;
-    let mut pages_left = MAX_PAGES;
+
     let mut valid_entry = false;
     for ph in table.chunks_exact(56) {
         let flags = u32::from_le_bytes(field(ph, 4)?);
@@ -110,13 +104,7 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
             return Err(Error::Permissions);
         }
         let pages = start / PAGE..end.div_ceil(PAGE);
-        pages_left = pages_left.checked_sub(pages.len()).ok_or(Error::Limit)?;
-        if segments
-            .iter()
-            .any(|s| s.pages.start < pages.end && pages.start < s.pages.end)
-        {
-            return Err(Error::Overlap);
-        }
+        segments.try_reserve(1).map_err(|_| Error::NoMemory)?;
         valid_entry |= exec && (start..start + filesz).contains(&entry);
         segments.push(Segment {
             start,
@@ -126,6 +114,13 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
             exec,
             pages,
         });
+    }
+    segments.sort_unstable_by_key(|s| s.pages.start);
+    if segments
+        .windows(2)
+        .any(|s| s[0].pages.end > s[1].pages.start)
+    {
+        return Err(Error::Overlap);
     }
     if !valid_entry {
         return Err(Error::Entry);

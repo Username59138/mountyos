@@ -80,18 +80,27 @@ def main():
                 raise SystemExit("Page fault address did not match the unmapped page")
     else:
         markers.extend([
-            "[ok] Heap: 1024 KiB, allocation and free verified",
+            "[ok] Heap: dynamic growth, alignment and page reclamation verified",
             "[ok] PIC / PIT: IRQ0 at 100 Hz",
             "[ok] Scheduler: 2 threads preempted, stacks reclaimed",
             "[ok] VFS: RAM files, directories and handles",
             "[ok] Namespaces: delegation, CoW and revocation verified",
-            "[ok] /ns: new, clone, ctl and handle lifetime verified",
+            "[ok] /ns: child paths, cloning and revocation verified",
             "[ok] VFS test allocations released",
             "[ok] ELF64: separate address spaces and private stacks verified",
             "[ok] Ring 3: SYSCALL stat, exit, EFAULT and ENOSYS verified",
             "[ok] Ring 3: shared namespace mount and unmount verified",
+            "[ok] Processes: spawn, preemption, /proc permissions and remove verified",
+            "[ok] Memory: anonymous, shared, CoW and mapping revocation verified",
+            "[ok] Services: open, stat, read, write, close and shared buffer verified",
+            "[ok] init: boot module ran as PID 1 and exited with status 0",
+            "[ok] Growth: 21 tasks, 48 FDs, 48 namespaces, 49 mappings and 21 services",
             "[ok] User faults: privilege, supervisor, RX, NX, guard and timeout verified",
         ])
+        if args.ram=="16M":
+            markers.append("[ok] Large mmap: ENOMEM and recovery verified")
+        elif args.ram in ("64M","256M","1G"):
+            markers.append("[ok] Large mmap: more than 16 MiB verified")
     if args.panic:
         markers.extend(["MOUNTY_PANIC: panicked at kernel/src/main.rs:", "intentional boot test"])
     if args.echo:

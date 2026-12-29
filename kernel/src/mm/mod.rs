@@ -3,7 +3,7 @@ mod frames;
 mod heap;
 mod paging;
 pub(crate) use heap::used_bytes;
-pub(crate) use paging::user::UserSpace;
+pub(crate) use paging::user::{Buffer, UserSpace};
 
 use crate::{console, sync::IrqCell};
 use frames::Frames;
@@ -54,20 +54,10 @@ pub fn init() {
         unsafe { crate::hal::test_page_fault(probe) };
     }
 
-    let heap_base = vm.base + PAGE;
-    assert!(
-        vm.map_range(heap_base, heap::SIZE / PAGE),
-        "no space for kernel heap"
-    );
-    // SAFETY: dedicated pages kept mapped for the lifetime of the kernel.
-    unsafe { heap::init(heap_base) };
     VM.with(|slot| *slot = Some(vm));
     heap::check();
     console::ok();
-    println!(
-        "Heap: {} KiB, allocation and free verified",
-        heap::SIZE / 1024
-    );
+    println!("Heap: dynamic growth, alignment and page reclamation verified");
 }
 
 fn with_space<R>(f: impl FnOnce(&mut Space) -> R) -> R {
@@ -78,14 +68,32 @@ pub fn free_frames() -> usize {
     with_space(|vm| vm.frames.count)
 }
 
+// Keep a kernel stack's worth of frames available for dispatch and
+// reclamation when a user mapping runs the machine out of physical pages.
+pub(super) fn user_frames() -> usize {
+    free_frames().saturating_sub(STACK_PAGES)
+}
+
 // Each kernel thread gets a dedicated stack bracketed by unmapped guard pages.
 pub fn stack(slot: usize) -> Option<usize> {
     with_space(|vm| {
-        let guard = vm.base + (2 << 20) + slot * (STACK_PAGES + 1) * PAGE;
-        let start = guard + PAGE;
-        let top = start + STACK_PAGES * PAGE;
-        assert!(vm.translate(guard).is_none() && vm.translate(top).is_none());
-        vm.map_range(start, STACK_PAGES).then_some(top)
+        let span = (STACK_PAGES + 1) * PAGE;
+        let guard = vm
+            .slot_end()
+            .checked_sub(PAGE.checked_add(slot.checked_mul(span)?)?)?;
+        let top = guard + span;
+        if guard <= vm.base
+            || (guard..=top)
+                .step_by(PAGE)
+                .any(|p| vm.translate(p).is_some())
+        {
+            return None;
+        }
+        if !vm.map_range(guard + PAGE, STACK_PAGES) {
+            return None;
+        }
+        vm.stack_floor = vm.stack_floor.min(guard);
+        Some(top)
     })
 }
 
@@ -94,6 +102,13 @@ pub unsafe fn release_stack(top: usize) {
     with_space(|vm| {
         for i in 1..=STACK_PAGES {
             assert!(unsafe { vm.unmap(top - i * PAGE) });
+        }
+        while vm.stack_floor < vm.slot_end() - PAGE && vm.translate(vm.stack_floor + PAGE).is_none()
+        {
+            vm.stack_floor += (STACK_PAGES + 1) * PAGE;
+        }
+        if vm.stack_floor == vm.slot_end() - PAGE {
+            vm.stack_floor = vm.slot_end();
         }
     });
 }

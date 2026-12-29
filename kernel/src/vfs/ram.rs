@@ -4,10 +4,34 @@ use super::{Error, Kind, Result};
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
 
+#[derive(Default)]
+struct Data {
+    bytes: Vec<u8>,
+    #[cfg(not(test))]
+    pages: Option<Rc<crate::mm::Buffer>>,
+}
+
+impl Data {
+    fn len(&self) -> usize {
+        #[cfg(not(test))]
+        if let Some(buf) = &self.pages {
+            return buf.len();
+        }
+        self.bytes.len()
+    }
+    fn read(&self, pos: usize, out: &mut [u8]) {
+        #[cfg(not(test))]
+        if let Some(buf) = &self.pages {
+            return buf.read(pos, out);
+        }
+        out.copy_from_slice(&self.bytes[pos..pos + out.len()]);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Node {
     pub id: Rc<()>,
-    data: Option<Rc<RefCell<Vec<u8>>>>,
+    data: Option<Rc<RefCell<Data>>>,
 }
 
 impl Node {
@@ -34,9 +58,32 @@ impl Node {
         let data = self.data.as_ref().ok_or(Error::IsDir)?.borrow();
         let n = buf.len().min(data.len().saturating_sub(pos));
         if n != 0 {
-            buf[..n].copy_from_slice(&data[pos..pos + n]);
+            data.read(pos, &mut buf[..n]);
         }
         Ok(n)
+    }
+
+    #[cfg(not(test))]
+    pub fn buffer(&self) -> Result<Rc<crate::mm::Buffer>> {
+        let mut data = self.data.as_ref().ok_or(Error::IsDir)?.borrow_mut();
+        if let Some(buf) = &data.pages {
+            return Ok(buf.clone());
+        }
+        let buf = crate::mm::Buffer::new(data.len()).ok_or(Error::NoSpace)?;
+        buf.write(0, &data.bytes);
+        data.bytes = Vec::new();
+        data.pages = Some(buf.clone());
+        Ok(buf)
+    }
+
+    #[cfg(not(test))]
+    pub fn mapped(&self, buf: &Rc<crate::mm::Buffer>) -> bool {
+        self.data.as_ref().is_some_and(|data| {
+            data.borrow()
+                .pages
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, buf))
+        })
     }
 
     // Copy up on the first write only. Preserve the logical node identity
@@ -45,21 +92,35 @@ impl Node {
         let data = self.data.as_ref().ok_or(Error::IsDir)?;
         let end = pos.checked_add(buf.len()).ok_or(Error::NoSpace)?;
         let size = end.max(data.borrow().len());
-        let target = if copy {
-            Rc::new(RefCell::new(Vec::new()))
-        } else {
-            data.clone()
-        };
+        let target = if copy { Rc::default() } else { data.clone() };
         {
             let mut out = target.borrow_mut();
-            let len = out.len();
-            out.try_reserve_exact(size - len)
-                .map_err(|_| Error::NoSpace)?;
-            if copy {
-                out.extend_from_slice(&data.borrow());
+            #[cfg(not(test))]
+            if let Some(pages) = &out.pages {
+                if end <= pages.len() {
+                    pages.write(pos, buf);
+                    return Ok(self.clone());
+                }
+                if Rc::strong_count(pages) > 1 {
+                    return Err(Error::Busy);
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).map_err(|_| Error::NoSpace)?;
+                bytes.resize(pages.len(), 0);
+                pages.read(0, &mut bytes);
+                out.bytes = bytes;
+                out.pages = None;
             }
-            out.resize(size, 0);
-            out[pos..end].copy_from_slice(buf);
+            let len = out.len();
+            out.bytes
+                .try_reserve_exact(size - len)
+                .map_err(|_| Error::NoSpace)?;
+            out.bytes.resize(size, 0);
+            if copy {
+                let src = data.borrow();
+                src.read(0, &mut out.bytes[..src.len()]);
+            }
+            out.bytes[pos..end].copy_from_slice(buf);
         }
         Ok(Self {
             id: self.id.clone(),

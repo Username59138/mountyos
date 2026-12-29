@@ -41,7 +41,7 @@ fn files_dirs_and_offsets() {
     );
     assert_eq!(ns.create("/doc", Dir), Err(Exists));
     assert_eq!(fd.readdir(), Err(NotDir));
-    assert_eq!(ns.open("/doc").unwrap().read(&mut buf), Err(IsDir));
+    assert_eq!(ns.open("/doc").unwrap().read(&mut buf), Ok(2));
     assert_eq!(ns.remove("/doc"), Err(NotEmpty));
     assert_eq!(ns.create("/absent/x", File), Err(NotFound));
     assert_eq!(ns.create("/doc/текст/x", Dir), Err(NotDir));
@@ -301,238 +301,197 @@ fn cross_namespace_self_cover_is_atomic() {
 }
 
 #[test]
-fn nsfs_factories_have_no_stat_side_effects_and_ids_are_local() {
+fn namespace_views_are_local_and_real_file_trees() {
     let owner = Namespace::bootstrap();
-    let other = Namespace::bootstrap();
-    assert_eq!(owner.open("/").unwrap().readdir().unwrap(), ["ns"]);
-    assert_eq!(owner.stat("/ns/new").unwrap().kind, File);
-    assert_eq!(owner.stat("/ns/clone").unwrap().kind, File);
-    assert_eq!(
-        owner.open("/ns").unwrap().readdir().unwrap(),
-        ["clone", "new", "self"]
-    );
-    let mut child = owner.open("/ns/new").unwrap();
-    let mut byte = [0];
-    for c in b"1\n" {
-        assert_eq!(child.read(&mut byte), Ok(1));
-        assert_eq!(byte[0], *c);
-    }
-    assert_eq!(child.read(&mut byte), Ok(0));
-    assert_eq!(
-        owner.open("/ns/1").unwrap().readdir().unwrap(),
-        ["ctl", "mounts", "status"]
-    );
-    assert_eq!(get(&owner, "/ns/1/mounts"), b"/\tw=1\n");
-    assert_eq!(get(&owner, "/ns/1/status"), b"id 1\nmounts 1\n");
-    assert_eq!(get(&owner, "/ns/self/status"), b"id self\nmounts 2\n");
-    for path in ["/ns/01", "/ns/+1", "/ns/0", "/ns/1/root", "/ns/2/ctl"] {
+    let id = owner.ns_create().unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(owner.open("/ns").unwrap().readdir().unwrap(), ["1", "self"]);
+    for path in [
+        "/ns/new",
+        "/ns/clone",
+        "/ns/01",
+        "/ns/0",
+        "/ns/+1",
+        "/ns/self/ctl",
+        "/ns/1/mounts",
+    ] {
         assert_eq!(owner.stat(path), Err(NotFound));
     }
-    assert_eq!(other.stat("/ns/1/ctl"), Err(NotFound));
-    let clone = owner.clone_ns().unwrap();
-    assert_eq!(clone.stat("/ns/1"), Err(NotFound));
-    let _local = clone.open("/ns/clone").unwrap();
-    assert_eq!(get(&clone, "/ns/1/mounts"), b"/\tw=1\n/ns\tw=1\n");
-    assert_eq!(get(&owner, "/ns/1/mounts"), b"/\tw=1\n");
-    assert_eq!(other.stat("/ns/1"), Err(NotFound));
+    owner.create("/ns/1/cfg", Dir).unwrap();
+    put(&owner, "/ns/1/cfg/settings", b"data");
+    let child = owner.bind(id).unwrap();
+    assert_eq!(get(&child, "/cfg/settings"), b"data");
+    assert_eq!(owner.stat("/cfg"), Err(NotFound));
+    assert_eq!(owner.open("/ns/1").unwrap().readdir().unwrap(), ["cfg"]);
+    owner.remove("/ns/1/cfg/settings").unwrap();
+    assert_eq!(child.stat("/cfg/settings"), Err(NotFound));
+    assert!(matches!(Namespace::bootstrap().bind(id), Err(NotFound)));
 }
 
 #[test]
-fn nsfs_control_lifetime_and_no_id_reuse() {
+fn closing_child_id_revokes_paths_but_bound_images_survive() {
     let owner = Namespace::bootstrap();
-    let first = owner.open("/ns/new").unwrap();
-    let mut second = owner.open("/ns/1/ctl").unwrap();
-    let mut status = owner.open("/ns/1/status").unwrap();
-    drop(first);
-    second.write(b"mount /ns /admin 0\n").unwrap();
-    assert_eq!(get(&owner, "/ns/1/mounts"), b"/\tw=1\n/admin\tw=0\n");
-    drop(second);
+    let id = owner.ns_create().unwrap();
+    put(&owner, "/ns/1/file", b"data");
+    let mut old = owner.open("/ns/1/file").unwrap();
+    let a = owner.bind(id).unwrap();
+    let b = owner.bind(id).unwrap();
+    owner.close_ns(id).unwrap();
     assert_eq!(owner.stat("/ns/1"), Err(NotFound));
-    let _next = owner.open("/ns/new").unwrap();
-    assert_eq!(status.read(&mut [0; 16]), Err(NotFound));
-    assert_eq!(
-        owner.open("/ns").unwrap().readdir().unwrap(),
-        ["2", "clone", "new", "self"]
-    );
+    assert_eq!(old.read(&mut [0]), Err(Access));
+    assert_eq!(owner.ns_create(), Ok(2));
+    assert_eq!(a.mount(&b, "/file", "/other", Write), Ok(()));
+    assert_eq!(get(&a, "/other"), b"data");
+    assert_eq!(a.mount(&b, "/", "/", Write), Err(Busy));
 }
 
 #[test]
-fn nsfs_commands_apply_to_the_child_and_use_the_callers_access() {
-    let owner = Namespace::bootstrap();
-    put(&owner, "/a file", b"data");
-    owner.mount(&owner, "/a file", "/ro", Read).unwrap();
-    let mut ctl = owner.open("/ns/new").unwrap();
-    assert_eq!(ctl.write(b"mount /ro /bad 1"), Err(Access));
-    ctl.write(b"mount /ro /cow 2").unwrap();
-    ctl.write(b"mount\t/a file\t/copy here\t1\n").unwrap();
-    assert_eq!(
-        get(&owner, "/ns/1/mounts"),
-        b"/\tw=1\n/copy here\tw=1\n/cow\tw=2\n"
-    );
-    ctl.write(b"restrict\t/copy here\t0").unwrap();
-    ctl.write(b"unmount /cow").unwrap();
-    assert_eq!(get(&owner, "/ns/1/mounts"), b"/\tw=1\n/copy here\tw=0\n");
-    assert_eq!(owner.stat("/copy here"), Err(NotFound));
-    assert_eq!(owner.stat("/a file").unwrap().mode, Write);
-    owner.unmount("/a file").unwrap();
-    assert_eq!(get(&owner, "/ns/1/mounts"), b"/\tw=1\n");
-}
-
-#[test]
-fn nsfs_rejects_malformed_or_batched_commands_without_mutation() {
+fn ns_portal_checks_each_grant_and_never_retargets_handles() {
     let ns = Namespace::bootstrap();
-    let mut ctl = ns.open("/ns/self/ctl").unwrap();
-    let before = get(&ns, "/ns/self/mounts");
-    for cmd in [
-        &b""[..],
-        b"restrict /ns 1",
-        b"unmount /ns\nunmount /",
-        b"unmount /ns extra",
-        b"mount /ns /x 3",
-        b"mount /ns /x 1 extra",
-        b"unmount /ns\0",
-        b"\xff",
-        b"unknown",
-    ] {
-        assert_eq!(ctl.write(cmd), Err(Invalid));
-    }
-    assert_eq!(get(&ns, "/ns/self/mounts"), before);
-    assert_eq!(ns.create("/ns/fake", File), Err(Access));
-    assert_eq!(ns.remove("/ns/new"), Err(Access));
-    assert_eq!(ns.mount(&ns, "/ns", "/ns/fake", Write), Err(Access));
-    assert_eq!(ns.open("/ns/self/mounts").unwrap().write(b"x"), Err(Access));
-    assert_eq!(ns.open("/ns/self/status").unwrap().write(b"x"), Err(Access));
+    ns.ns_create().unwrap();
+    put(&ns, "/ns/1/f", b"data");
+    ns.mount(&ns, "/ns", "/ro", Read).unwrap();
+    assert_eq!(ns.stat("/ro/1/f").unwrap().mode, Read);
+    assert_eq!(ns.open("/ro/1/f").unwrap().write(b"x"), Err(Access));
+    assert_eq!(ns.remove("/ro/1/f"), Err(Access));
+    assert_eq!(ns.create("/ro/1/new", File), Err(Access));
+    assert_eq!(ns.mount(&ns, "/ns/1/f", "/bad", Write), Err(Access));
+    assert_eq!(ns.mount(&ns, "/ns", "/ram", Ram), Err(Access));
+    let mut old = ns.open("/ns/1/f").unwrap();
+    ns.restrict("/ns").unwrap();
+    assert_eq!(old.write(b"x"), Err(Access));
+    ns.unmount("/ns").unwrap();
+    assert_eq!(old.read(&mut [0]), Err(Access));
 }
 
 #[test]
-fn nsfs_delegation_is_contextual_and_revocable() {
-    let (parent, child) = (Namespace::bootstrap(), Namespace::new());
-    let _parent_only = parent.open("/ns/new").unwrap();
-    assert_eq!(child.stat("/ns"), Err(NotFound));
-    assert_eq!(parent.mount(&child, "/ns", "/unsafe", Ram), Err(Access));
+fn private_child_lists_and_explicit_clone() {
+    let ns = Namespace::bootstrap();
+    put(&ns, "/file", b"ok");
+    let id = ns.ns_clone().unwrap();
+    let peer = ns.bind(0).unwrap();
+    let child = ns.bind(id).unwrap();
+    assert_eq!(peer.stat("/ns/1"), Err(NotFound));
+    child.ns_create().unwrap();
+    assert_eq!(ns.stat("/ns/1/ns/1"), Err(NotFound));
+    peer.mount(&peer, "/file", "/alias", Write).unwrap();
+    assert_eq!(get(&ns, "/ns/self/alias"), b"ok");
+    assert_eq!(child.stat("/alias"), Err(NotFound));
+    ns.unmount("/file").unwrap();
+    assert_eq!(child.stat("/file"), Err(NotFound));
+}
+
+#[test]
+fn proc_membership_and_authority_follow_mounts() {
+    let sys = vfs::Group::new();
+    let own = vfs::Group::new();
+    let admin = Namespace::new();
+    let user = Namespace::bootstrap();
+    sys.publish(&admin, "/system").unwrap();
+    user.create("/proc", Dir).unwrap();
+    admin.mount(&user, "/system", "/proc/sys", Read).unwrap();
+    own.publish(&user, "/proc/bob").unwrap();
+    sys.insert(1, 0, 4096).unwrap();
+    own.insert(2, 1, 8192).unwrap();
+    assert_eq!(user.open("/proc/sys").unwrap().readdir().unwrap(), ["1"]);
+    assert_eq!(get(&user, "/proc/sys/1/status"), b"pid 1\nparent 0\n");
+    assert_eq!(user.remove("/proc/sys/1"), Err(Access));
     assert_eq!(
-        parent.mount(&child, "/ns/1/ctl", "/control", Write),
+        user.open("/proc/sys/1/priority").unwrap().write(b"8"),
         Err(Access)
     );
-    parent.mount(&child, "/ns", "/admin", Write).unwrap();
-    assert_eq!(child.stat("/admin/1"), Err(NotFound));
-    assert_eq!(get(&child, "/admin/self/mounts"), b"/\tw=1\n/admin\tw=1\n");
-    let mut ctl = child.open("/admin/self/ctl").unwrap();
-    let mut factory = child.open("/admin/new").unwrap();
-    parent.restrict("/ns").unwrap();
-    assert_eq!(ctl.write(b"unmount /admin"), Err(Access));
-    assert_eq!(factory.write(b"restrict / 0"), Err(Access));
-    assert!(matches!(child.open("/admin/clone"), Err(Access)));
-    assert!(matches!(child.open("/admin/new"), Err(Access)));
-    assert_eq!(get(&child, "/admin/self/mounts"), b"/\tw=1\n/admin\tw=0\n");
-    parent.unmount("/ns").unwrap();
-    assert_eq!(child.stat("/admin"), Err(NotFound));
-    assert_eq!(ctl.read(&mut [0; 8]), Err(Access));
-    assert_eq!(factory.write(b"unmount /"), Err(Access));
+    assert_eq!(user.mount(&user, "/proc", "/cow", Ram), Err(Access));
+    assert_eq!(
+        user.mount(&user, "/proc/sys", "/bypass", Write),
+        Err(Access)
+    );
+    assert_eq!(user.create("/proc/bob/3", Dir), Err(Access));
+    assert_eq!(user.remove("/proc/bob/2/priority"), Err(Access));
+    assert_eq!(
+        user.open("/proc/bob/2/status").unwrap().write(b"fake"),
+        Err(Access)
+    );
+    assert_eq!(get(&user, "/proc/bob/2/memory"), b"8192\n");
+    let mut fd = user.open("/proc/bob/2/priority").unwrap();
+    assert_eq!(fd.write(b"9"), Err(Invalid));
+    fd.write(b"5\n").unwrap();
+    assert_eq!(own.quantum(2), Some(5));
+    user.remove("/proc/bob/2").unwrap();
+    assert_eq!(fd.write(b"4"), Err(Access));
+    assert_eq!(own.quantum(2), None);
+    user.unmount("/proc/sys/1").unwrap();
+    assert_eq!(user.stat("/proc/sys/1"), Err(NotFound));
+    assert_eq!(sys.quantum(1), Some(1));
+    sys.retire(1);
+    assert_eq!(sys.quantum(1), None);
 }
 
 #[test]
-fn nsfs_clone_self_can_drop_control_without_affecting_parent() {
-    let parent = Namespace::bootstrap();
-    let mut cloned = parent.open("/ns/clone").unwrap();
-    assert_eq!(get(&parent, "/ns/1/mounts"), b"/\tw=1\n/ns\tw=1\n");
-    cloned.write(b"unmount /ns").unwrap();
-    assert_eq!(get(&parent, "/ns/1/mounts"), b"/\tw=1\n");
-    let mut self_ctl = parent.open("/ns/self/ctl").unwrap();
-    self_ctl.write(b"unmount /ns\n").unwrap();
-    assert_eq!(parent.stat("/ns"), Err(NotFound));
-    assert_eq!(cloned.write(b"restrict / 0"), Err(Access));
-    assert_eq!(self_ctl.write(b"restrict / 0"), Err(Access));
-    assert!(parent.open("/").unwrap().readdir().unwrap().is_empty());
+fn service_grants_are_typed_and_revocable() {
+    let server = Namespace::new();
+    server.serve("/echo", 7).unwrap();
+    let client = Namespace::new();
+    server.mount(&client, "/echo", "/s", Read).unwrap();
+    let fd = client.open("/s/path").unwrap();
+    assert_eq!(fd.service(), Ok(Some((7, "/path", Read))));
+    assert_eq!(server.mount(&client, "/echo", "/cow", Ram), Err(Access));
+    server.unmount("/echo").unwrap();
+    assert_eq!(fd.service(), Err(Access));
 }
 
 #[test]
-fn self_binding_shares_live_mounts_but_not_child_controls() {
+fn nested_namespace_access_respects_both_read_only_boundaries() {
     let owner = Namespace::bootstrap();
-    put(&owner, "/file", b"bytes");
-    let _private = owner.open("/ns/new").unwrap();
-    let peer = owner
-        .open("/ns/self/ctl")
-        .unwrap()
-        .bind_namespace()
-        .unwrap();
-    assert_eq!(peer.stat("/ns/1"), Err(NotFound));
-    let _other = peer.open("/ns/clone").unwrap();
-    assert_eq!(get(&owner, "/ns/1/mounts"), b"/\tw=1\n");
-    assert_eq!(get(&peer, "/ns/1/mounts"), b"/\tw=1\n/ns\tw=1\n");
-
-    owner.mount(&owner, "/file", "/alias", Write).unwrap();
-    let mut fd = peer.open("/alias").unwrap();
-    peer.restrict("/alias").unwrap();
-    assert_eq!(owner.stat("/alias").unwrap().mode, Read);
-    assert_eq!(fd.write(b"x"), Err(Access));
-    owner.unmount("/alias").unwrap();
-    assert_eq!(fd.read(&mut [0]), Err(Access));
-    assert_eq!(peer.stat("/alias"), Err(NotFound));
-    peer.unmount("/file").unwrap();
-    assert_eq!(owner.stat("/file"), Err(NotFound));
+    put(&owner, "/original", b"v1");
+    let id = owner.ns_create().unwrap();
+    let target = owner.target(id).unwrap();
+    owner.mount(&target, "/original", "/input", Read).unwrap();
+    owner.mount(&target, "/original", "/copy", Ram).unwrap();
+    let mut ro = owner.open("/ns/1/input").unwrap();
+    assert_eq!(ro.write(b"x"), Err(Access));
+    assert_eq!(owner.remove("/ns/1/input"), Err(Busy));
+    owner.open("/ns/1/copy").unwrap().write(b"v2").unwrap();
+    assert_eq!(get(&owner, "/original"), b"v1");
+    assert_eq!(get(&owner.bind(id).unwrap(), "/copy"), b"v2");
+    owner.unmount("/original").unwrap();
+    assert_eq!(ro.read(&mut [0]), Err(Access));
+    assert_eq!(owner.stat("/ns/1/copy"), Err(NotFound));
 }
 
 #[test]
-fn repeated_bindings_keep_the_table_after_control_close() {
-    let owner = Namespace::bootstrap();
-    put(&owner, "/file", b"original");
-    let mut ctl = owner.open("/ns/new").unwrap();
-    let a = ctl.bind_namespace().unwrap();
-    let b = owner.open("/ns/1/ctl").unwrap().bind_namespace().unwrap();
-    ctl.write(b"mount /file /work 2").unwrap();
-    drop(ctl);
-    assert_eq!(owner.stat("/ns/1"), Err(NotFound));
-    a.open("/work").unwrap().write(b"modified").unwrap();
-    drop(a);
-    assert_eq!(get(&b, "/work"), b"modified");
-    assert_eq!(get(&owner, "/file"), b"original");
-    owner.unmount("/file").unwrap();
-    assert_eq!(b.stat("/work"), Err(NotFound));
+fn proc_grants_remain_revocable_through_aliases_and_nested_ids() {
+    let ns = Namespace::bootstrap();
+    let group = vfs::Group::new();
+    group.publish(&ns, "/tasks").unwrap();
+    let id = ns.ns_clone().unwrap();
+    let target = ns.target(id).unwrap();
+    ns.mount(&target, "/tasks", "/alias", Write).unwrap();
+    ns.mount(&ns, "/ns", "/ro", Read).unwrap();
+    group.insert(42, 1, 123).unwrap();
+    assert_eq!(ns.remove("/ro/1/alias/42"), Err(Access));
+    let mut priority = ns.open("/ns/1/alias/42/priority").unwrap();
+    ns.restrict("/tasks").unwrap();
+    assert_eq!(priority.write(b"2"), Err(Access));
+    assert_eq!(ns.remove("/ns/1/alias/42"), Err(Access));
+    assert_eq!(group.quantum(42), Some(1));
+    ns.unmount("/tasks").unwrap();
+    assert_eq!(priority.read(&mut [0]), Err(Access));
+    assert_eq!(group.quantum(42), Some(1));
 }
 
 #[test]
-fn explicit_clone_has_its_own_table_and_preserves_source_revocation() {
-    let owner = Namespace::bootstrap();
-    put(&owner, "/file", b"data");
-    owner.mount(&owner, "/file", "/shared", Write).unwrap();
-    let ctl = owner.open("/ns/clone").unwrap();
-    let a = ctl.bind_namespace().unwrap();
-    let b = ctl.bind_namespace().unwrap();
-    owner.mount(&owner, "/file", "/later", Read).unwrap();
-    assert_eq!(a.stat("/later"), Err(NotFound));
-    a.mount(&a, "/shared", "/local", Write).unwrap();
-    assert_eq!(get(&b, "/local"), b"data");
-    assert_eq!(owner.stat("/local"), Err(NotFound));
-    owner.restrict("/shared").unwrap();
-    assert_eq!(b.stat("/local").unwrap().mode, Read);
-    owner.unmount("/shared").unwrap();
-    assert_eq!(a.stat("/shared"), Err(NotFound));
-    assert_eq!(b.stat("/local"), Err(NotFound));
-}
-
-#[test]
-fn binding_requires_a_live_writable_control_handle() {
-    let owner = Namespace::bootstrap();
-    put(&owner, "/ctl", b"");
-    assert!(matches!(
-        owner.open("/ctl").unwrap().bind_namespace(),
-        Err(Invalid)
-    ));
-    for path in ["/ns", "/ns/self/status", "/ns/self/mounts"] {
-        assert!(matches!(
-            owner.open(path).unwrap().bind_namespace(),
-            Err(Access)
-        ));
-    }
-    let ctl = owner.open("/ns/new").unwrap();
-    let attached = ctl.bind_namespace().unwrap();
-    owner.mount(&owner, "/ns", "/readonly", Read).unwrap();
-    let ro = owner.open("/readonly/1/ctl").unwrap();
-    assert!(matches!(ro.bind_namespace(), Err(Access)));
-    owner.restrict("/ns").unwrap();
-    assert!(matches!(ctl.bind_namespace(), Err(Access)));
-    owner.unmount("/ns").unwrap();
-    assert!(matches!(ctl.bind_namespace(), Err(Access)));
-    assert!(attached.stat("/").is_ok());
+fn multiple_bindings_revalidate_handles_after_a_shared_table_change() {
+    let ns = Namespace::bootstrap();
+    let a = ns.bind(0).unwrap();
+    let b = ns.bind(0).unwrap();
+    put(&ns, "/file", b"data");
+    a.mount(&a, "/file", "/alias", Write).unwrap();
+    let mut opened = b.open("/alias").unwrap();
+    ns.restrict("/alias").unwrap();
+    assert_eq!(opened.write(b"x"), Err(Access));
+    assert_eq!(get(&b, "/alias"), b"data");
+    a.unmount("/alias").unwrap();
+    a.mount(&a, "/file", "/alias", Write).unwrap();
+    assert_eq!(opened.read(&mut [0]), Err(Access));
+    assert_eq!(b.stat("/alias").unwrap().mode, Write);
 }

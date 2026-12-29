@@ -1,121 +1,198 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Fixed first-fit kernel heap. Metadata lives outside the managed bytes.
+//! Demand-paged kernel heap. Large runs have no inline metadata. A small
+//! allocation belongs to a size-class page with an intrusive free bitmap.
+//! Neither page lookup nor list manipulation can call the allocator.
+use super::{with_space, PAGE};
 use crate::sync::IrqCell;
-use core::alloc::{GlobalAlloc, Layout};
-use core::ptr;
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    ptr,
+};
 
-pub const SIZE: usize = 1024 * 1024;
-const UNIT: usize = 16;
-const UNITS: usize = SIZE / UNIT;
+const MIN: usize = 16;
+const CLASSES: usize = (PAGE / MIN).ilog2() as usize;
 
-struct Bitmap {
-    base: usize,
-    used: [u64; UNITS / 64],
+struct Slab {
+    prev: usize,
+    next: usize,
+    live: usize,
+    free: [u64; PAGE / MIN / 64],
 }
 
-impl Bitmap {
-    fn mark(&mut self, start: usize, n: usize, busy: bool) {
-        for i in start..start + n {
-            let bit = 1u64 << (i % 64);
-            let word = &mut self.used[i / 64];
-            if busy {
-                *word |= bit;
+struct State {
+    partial: [usize; CLASSES],
+    used: usize,
+}
+
+fn class(layout: Layout) -> Option<(usize, usize)> {
+    let size = layout.size().max(layout.align()).max(MIN);
+    if size > PAGE / 2 {
+        return None;
+    }
+    let stride = size.next_power_of_two();
+    Some(((stride / MIN).ilog2() as usize, stride))
+}
+
+impl State {
+    // SAFETY: all list nodes are mapped slab headers. Access is serialized
+    // by HEAP and the address is not present in the list before insertion.
+    unsafe fn link(&mut self, index: usize, addr: usize) {
+        let head = self.partial[index];
+        unsafe {
+            let slab = &mut *(addr as *mut Slab);
+            slab.prev = 0;
+            slab.next = head;
+            if head != 0 {
+                (*(head as *mut Slab)).prev = addr;
+            }
+        }
+        self.partial[index] = addr;
+    }
+
+    // SAFETY: addr is a linked page in this class. Never follow a link
+    // after returning the page to the frame allocator.
+    unsafe fn unlink(&mut self, index: usize, addr: usize) {
+        unsafe {
+            let slab = &*(addr as *const Slab);
+            if slab.prev == 0 {
+                self.partial[index] = slab.next;
             } else {
-                *word &= !bit;
+                (*(slab.prev as *mut Slab)).next = slab.next;
+            }
+            if slab.next != 0 {
+                (*(slab.next as *mut Slab)).prev = slab.prev;
             }
         }
     }
 
-    fn reserve(&mut self, layout: Layout) -> *mut u8 {
-        if self.base == 0 || layout.size() > SIZE {
-            return ptr::null_mut();
-        }
-        let n = layout.size().div_ceil(UNIT);
-        let align = layout.align().max(UNIT);
-        let mut next = self.base;
-        while let Some(aligned) = next.checked_add(align - 1).map(|p| p & !(align - 1)) {
-            let start = (aligned - self.base) / UNIT;
-            if start > UNITS - n {
-                break;
+    fn reserve(&mut self, layout: Layout) -> Option<usize> {
+        let Some((index, stride)) = class(layout) else {
+            return with_space(|vm| vm.heap_pages(layout.size().div_ceil(PAGE), layout.align()));
+        };
+        let mut addr = self.partial[index];
+        if addr == 0 {
+            addr = with_space(|vm| vm.heap_pages(1, PAGE))?;
+            let mut slab = Slab {
+                prev: 0,
+                next: 0,
+                live: 0,
+                free: [0; PAGE / MIN / 64],
+            };
+            for i in size_of::<Slab>().div_ceil(stride)..PAGE / stride {
+                slab.free[i / 64] |= 1 << (i % 64);
             }
-            let occupied = (start..start + n).find(|i| self.used[i / 64] & (1u64 << (i % 64)) != 0);
-            if let Some(i) = occupied {
-                next = self.base + (i + 1) * UNIT;
-            } else {
-                self.mark(start, n, true);
-                return aligned as *mut u8;
+            // SAFETY: this is a fresh aligned page and header bytes are
+            // excluded from the available slots above.
+            unsafe {
+                (addr as *mut Slab).write(slab);
+                self.link(index, addr);
             }
         }
-        ptr::null_mut()
+        // SAFETY: only non-full slabs are linked, and a set bit denotes
+        // a disjoint, stride-aligned slot outside the header.
+        unsafe {
+            let slab = &mut *(addr as *mut Slab);
+            let word = slab.free.iter().position(|w| *w != 0)?;
+            let bit = slab.free[word].trailing_zeros() as usize;
+            slab.free[word] &= slab.free[word] - 1;
+            slab.live += 1;
+            if slab.free.iter().all(|w| *w == 0) {
+                self.unlink(index, addr);
+            }
+            Some(addr + (word * 64 + bit) * stride)
+        }
+    }
+
+    // SAFETY: ptr and layout must describe a live allocation of this heap.
+    unsafe fn release(&mut self, ptr: usize, layout: Layout) {
+        let Some((index, stride)) = class(layout) else {
+            with_space(|vm| unsafe { vm.release_heap(ptr, layout.size().div_ceil(PAGE)) });
+            return;
+        };
+        let addr = ptr & !(PAGE - 1);
+        let slot = (ptr - addr) / stride;
+        unsafe {
+            let slab = &mut *(addr as *mut Slab);
+            let full = slab.free.iter().all(|w| *w == 0);
+            slab.free[slot / 64] |= 1 << (slot % 64);
+            slab.live -= 1;
+            if slab.live == 0 {
+                if !full {
+                    self.unlink(index, addr);
+                }
+                with_space(|vm| vm.release_heap(addr, 1));
+            } else if full {
+                self.link(index, addr);
+            }
+        }
     }
 }
 
-struct Heap(IrqCell<Bitmap>);
-
+struct Heap(IrqCell<State>);
 #[global_allocator]
-static HEAP: Heap = Heap(IrqCell::new(Bitmap {
-    base: 0,
-    used: [0; UNITS / 64],
+static HEAP: Heap = Heap(IrqCell::new(State {
+    partial: [0; CLASSES],
+    used: 0,
 }));
 
-// SAFETY: base is initialized once to a dedicated mapped span. IRQ-safe
-// reservations are disjoint, aligned and retained until the matching free.
+// SAFETY: VM is installed before the first allocation. Heap -> VM is the
+// only lock order. Both critical sections run with interrupts masked.
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.0.with(|map| map.reserve(layout))
+        self.0.with(|state| match state.reserve(layout) {
+            Some(addr) => {
+                state.used += layout.size();
+                addr as *mut u8
+            }
+            None => ptr::null_mut(),
+        })
     }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        self.0.with(|map| {
-            let start = (ptr as usize - map.base) / UNIT;
-            map.mark(start, layout.size().div_ceil(UNIT), false);
+        self.0.with(|state| {
+            unsafe { state.release(ptr as usize, layout) };
+            state.used -= layout.size();
         })
     }
 }
 
-/// SAFETY: caller provides SIZE fresh, permanently mapped bytes.
-pub(super) unsafe fn init(base: usize) {
-    HEAP.0.with(|map| {
-        assert_eq!(map.base, 0);
-        map.base = base;
-    });
-}
-
 pub(crate) fn used_bytes() -> usize {
-    HEAP.0.with(|m| {
-        m.used
-            .iter()
-            .map(|w| w.count_ones() as usize)
-            .sum::<usize>()
-            * UNIT
-    })
+    HEAP.0.with(|s| s.used)
 }
 
 pub(super) fn check() {
-    use alloc::{boxed::Box, vec};
-    let before = used_bytes();
+    use alloc::vec::Vec;
+    let before = (super::free_frames(), used_bytes());
+    // Cross both the old heap boundary and a page-table boundary. Keep
+    // small objects alive across growth and release in non-LIFO order.
     {
-        let data = core::hint::black_box(vec![0x5au8; 8193]);
-        let value = core::hint::black_box(Box::new(0x1234_u64));
-        assert_eq!(data[8192], 0x5a);
-        assert_eq!(*value, 0x1234);
-        assert!(used_bytes() > before);
-        let layout = Layout::from_size_align(33, 8192).unwrap();
-        // SAFETY: nonzero layout and matching deallocation, no use after free.
+        let mut blocks = Vec::new();
+        for i in 0..600 {
+            let layout = Layout::from_size_align(1 + i % 97, 1 << (i % 9)).unwrap();
+            let block = unsafe { HEAP.alloc(layout) };
+            assert!(!block.is_null() && (block as usize) % layout.align() == 0);
+            unsafe { block.write_bytes(i as u8, layout.size()) };
+            blocks.push((block, layout, i as u8));
+        }
+        let large = Layout::from_size_align((2 << 20) + 33, 8192).unwrap();
         unsafe {
-            let block = HEAP.alloc(layout);
-            assert!(!block.is_null() && (block as usize) % 8192 == 0);
-            HEAP.dealloc(block, layout);
+            let buf = HEAP.alloc(large);
+            assert!(!buf.is_null() && (buf as usize) % 8192 == 0);
+            buf.add(large.size() - 1).write_volatile(0xa6);
+            assert!(super::free_frames() + 512 < before.0);
+            let impossible =
+                Layout::from_size_align((super::free_frames() + 1) * PAGE, PAGE).unwrap();
+            assert!(HEAP.alloc(impossible).is_null());
+            assert_eq!(buf.add(large.size() - 1).read_volatile(), 0xa6);
+            HEAP.dealloc(buf, large);
+        }
+        while !blocks.is_empty() {
+            let (block, layout, value) = blocks.swap_remove(blocks.len() / 2);
+            unsafe {
+                assert_eq!(block.add(layout.size() - 1).read(), value);
+                HEAP.dealloc(block, layout);
+            }
         }
     }
-    assert_eq!(used_bytes(), before);
-    // At boot the heap is otherwise empty. Reuse the entire span and
-    // verify that exhaustion returns null without damaging the allocation.
-    let whole = Layout::from_size_align(SIZE, 4096).unwrap();
-    unsafe {
-        let block = HEAP.alloc(whole);
-        assert!(!block.is_null());
-        assert!(HEAP.alloc(Layout::new::<u8>()).is_null());
-        HEAP.dealloc(block, whole);
-    }
-    assert_eq!(used_bytes(), before);
+    assert_eq!((super::free_frames(), used_bytes()), before, "heap leak");
 }

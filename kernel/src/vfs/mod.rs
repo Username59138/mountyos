@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Kernel-local VFS. A namespace and its handles stay on one owner thread.
-//! No syscall ABI or implicit access to a global filesystem.
+//! Callers can only resolve paths within a supplied namespace.
 #![forbid(unsafe_code)]
 #[cfg(not(test))]
 mod boot;
@@ -8,11 +8,13 @@ mod boot;
 pub use boot::init;
 mod mount;
 mod nsfs;
+mod procfs;
+pub use procfs::Group;
 mod ram;
 
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
-use mount::{Lookup, Mount};
+use mount::{Backend, Lookup, Mount};
 pub use mounty_abi::MountMode as Mode;
 use ram::Node;
 
@@ -84,6 +86,7 @@ fn parent(path: &str) -> Result<&str> {
 type MountTable = BTreeMap<String, Rc<Mount>>;
 
 /// One caller's view of a live mount table. Child controls are caller-local.
+#[derive(Clone)]
 pub struct Namespace {
     controls: Rc<nsfs::Directory>,
     mounts: Rc<RefCell<MountTable>>,
@@ -92,7 +95,7 @@ pub struct Namespace {
 impl Namespace {
     /// A private empty RAM root, with no inherited mounts or files.
     pub fn new() -> Self {
-        let table = MountTable::from([(String::new(), Mount::root(false))]);
+        let table = MountTable::from([(String::new(), Mount::root(Backend::Ram))]);
         Self::from_table(table)
     }
 
@@ -109,7 +112,7 @@ impl Namespace {
         ns.route("").0.mask("/ns");
         ns.mounts
             .borrow_mut()
-            .insert("/ns".into(), Mount::root(true));
+            .insert("/ns".into(), Mount::root(Backend::Ns));
         ns
     }
 
@@ -140,7 +143,7 @@ impl Namespace {
 
     fn find(&self, path: &str) -> Result<Lookup> {
         let (grant, tail) = self.route(path);
-        if grant.control && !tail.is_empty() {
+        if matches!(grant.backend, Backend::Ns | Backend::Service(_)) && !tail.is_empty() {
             return Err(Error::Access);
         }
         grant.lookup(tail, None)
@@ -179,7 +182,7 @@ impl Namespace {
             }
         }
         let (outer, relative) = target.route(dst);
-        if outer.control {
+        if outer.backend != Backend::Ram {
             return Err(Error::Access);
         }
         if (!dst.is_empty() && relative.is_empty()) || target.has_mounts(dst) {
@@ -189,7 +192,7 @@ impl Namespace {
         // Prepare the whole visible subtree before publishing any entry.
         // Never expose a covered lower directory under a nested mount.
         let (source, tail) = self.route(src);
-        if source.control && dst.is_empty() {
+        if source.backend != Backend::Ram && dst.is_empty() {
             return Err(Error::Invalid);
         }
         let mut additions = BTreeMap::new();
@@ -231,7 +234,7 @@ impl Namespace {
             grant.detach();
             let mut table = self.mounts.borrow_mut();
             if path.is_empty() {
-                table.insert(String::new(), Mount::root(false));
+                table.insert(String::new(), Mount::root(Backend::Ram));
             } else {
                 table.remove(path);
             }
@@ -256,53 +259,68 @@ impl Namespace {
     }
 
     pub fn create(&self, path: &str, kind: Kind) -> Result<()> {
-        let path = key(path)?;
-        let found = self.walk(path)?;
+        let view = self.locate(key(path)?)?;
+        if view.grant.backend != Backend::Ram || view.readonly {
+            return Err(Error::Access);
+        }
+        let found = view.lookup()?;
         if found.node.is_some() {
             return Err(Error::Exists);
         }
-        found.writable()?;
         found.set(Some(Node::new(kind)))
     }
 
     pub fn remove(&self, path: &str) -> Result<()> {
-        let path = key(path)?;
-        if self.mounts.borrow().contains_key(path) || self.has_mounts(path) {
+        let view = self.locate(key(path)?)?;
+        let ns = &view.ns;
+        let path = view.path;
+        if view.tail.is_empty() || ns.has_mounts(path) {
             return Err(Error::Busy);
         }
-        let found = self.walk(path)?;
+        let found = view.lookup()?;
         let node = found.node.as_ref().ok_or(Error::NotFound)?;
         found.writable()?;
-        if node.kind() == Kind::Dir && !self.list(path)?.is_empty() {
+        match view.grant.backend {
+            Backend::Proc => return procfs::remove(&view.grant, view.tail),
+            Backend::Ram => (),
+            _ => return Err(Error::Access),
+        }
+        if node.kind() == Kind::Dir && !ns.list(path)?.is_empty() {
             return Err(Error::NotEmpty);
         }
         found.remove()
     }
 
-    // Check the mount and all its ancestors before dispatching virtual paths.
-    fn resolve<'a>(&self, path: &'a str) -> Result<(&'a str, Lookup, Option<nsfs::File>)> {
-        let (grant, tail) = self.route(path);
-        if grant.control {
-            let base = &path[..path.len() - tail.len()];
-            let found = self.walk(base)?;
-            let file = nsfs::File::lookup(self, tail)?;
-            Ok((base, found, Some(file)))
-        } else {
-            Ok((path, self.walk(path)?, None))
-        }
-    }
-
     pub fn stat(&self, path: &str) -> Result<Stat> {
-        let (_, found, virtual_file) = self.resolve(key(path)?)?;
-        if let Some(file) = virtual_file {
-            return file.stat(self, found.mode);
-        }
+        let view = self.locate(key(path)?)?;
+        let found = view.lookup()?;
         let node = found.node.ok_or(Error::NotFound)?;
         Ok(Stat {
             kind: node.kind(),
             size: node.len(),
             mode: found.mode,
         })
+    }
+
+    fn install(&self, path: &str, mount: Rc<Mount>) -> Result<()> {
+        let path = key(path)?;
+        self.directory(parent(path)?)?;
+        let (outer, tail) = self.route(path);
+        if outer.backend != Backend::Ram || tail.is_empty() || self.has_mounts(path) {
+            return Err(Error::Busy);
+        }
+        let found = self.walk(path)?;
+        found.writable()?;
+        if found.node.is_some() {
+            return Err(Error::Exists);
+        }
+        outer.mask(tail);
+        self.mounts.borrow_mut().insert(path.into(), mount);
+        Ok(())
+    }
+
+    pub fn serve(&self, path: &str, id: u64) -> Result<()> {
+        self.install(path, Mount::root(Backend::Service(id)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<String>> {
@@ -334,38 +352,46 @@ impl Namespace {
         Ok(visible)
     }
 
-    pub fn open(&self, path: &str) -> Result<Handle<'_>> {
-        let (path, found, file) = self.resolve(key(path)?)?;
-        let id = found.node.ok_or(Error::NotFound)?.id;
-        let virtual_file = file.map(|f| f.open(self, found.mode)).transpose()?;
+    pub fn open(&self, path: &str) -> Result<Handle> {
+        let view = self.locate(key(path)?)?;
+        let found = view.lookup()?;
+        let node = found.node.ok_or(Error::NotFound)?;
         Ok(Handle {
-            ns: self,
-            virtual_file,
+            ns: self.clone(),
             path: path.into(),
-            grant: self.route(path).0,
-            id,
+            route: view.route,
+            id: node.id,
             pos: 0,
         })
     }
 }
 
-/// Dropping a handle closes it. Each operation rechecks both the grant
-/// and the node identity, including through renamed mount chains.
-pub struct Handle<'a> {
-    ns: &'a Namespace,
-    virtual_file: Option<nsfs::File>,
+/// A descriptor keeps its original route and identity across namespace changes.
+#[derive(Clone)]
+pub struct Handle {
+    ns: Namespace,
     path: String,
-    grant: Rc<Mount>,
+    route: Vec<Rc<Mount>>,
     id: Rc<()>,
     pos: usize,
 }
 
-impl Handle<'_> {
-    fn check(&self) -> Result<Lookup> {
-        if !Rc::ptr_eq(&self.grant, &self.ns.route(&self.path).0) {
+impl Handle {
+    fn check(&self) -> Result<(nsfs::View<'_>, Lookup)> {
+        let view = self
+            .ns
+            .locate(key(&self.path)?)
+            .map_err(|_| Error::Access)?;
+        if self.route.len() != view.route.len()
+            || !self
+                .route
+                .iter()
+                .zip(&view.route)
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+        {
             return Err(Error::Access);
         }
-        let found = self.ns.walk(&self.path).map_err(|_| Error::Access)?;
+        let found = view.lookup().map_err(|_| Error::Access)?;
         if !found
             .node
             .as_ref()
@@ -373,48 +399,82 @@ impl Handle<'_> {
         {
             return Err(Error::Access);
         }
-        Ok(found)
+        Ok((view, found))
     }
 
-    /// Bind an image to the live table without inheriting the caller's controls.
-    pub fn bind_namespace(&self) -> Result<Namespace> {
-        let mode = self.check()?.mode;
-        let target = self
-            .virtual_file
-            .as_ref()
-            .ok_or(Error::Invalid)?
-            .target(self.ns, mode)?;
-        Ok(Namespace {
-            controls: Rc::default(),
-            mounts: Rc::clone(&target.mounts),
+    #[cfg(not(test))]
+    pub fn file_buffer(&self, len: usize, write: bool) -> Result<Rc<crate::mm::Buffer>> {
+        let (view, found) = self.check()?;
+        if view.grant.backend != Backend::Ram {
+            return Err(Error::Access);
+        }
+        let node = found.node.as_ref().ok_or(Error::Access)?;
+        if len == 0 || node.len() != len {
+            return Err(Error::Invalid);
+        }
+        if write {
+            found.writable()?;
+            found.copy_up()?;
+        }
+        self.check()?.1.node.ok_or(Error::Access)?.buffer()
+    }
+
+    #[cfg(not(test))]
+    pub fn mapping_access(&self, buf: &Rc<crate::mm::Buffer>) -> Option<bool> {
+        let (view, found) = self.check().ok()?;
+        if view.grant.backend == Backend::Ram && !found.node?.mapped(buf) {
+            return None;
+        }
+        Some(found.mode != Mode::Read)
+    }
+
+    pub fn service(&self) -> Result<Option<(u64, &str, Mode)>> {
+        let (view, found) = self.check()?;
+        Ok(match view.grant.backend {
+            Backend::Service(id) => Some((id, view.tail, found.mode)),
+            _ => None,
         })
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let found = self.check()?;
-        let n = match &self.virtual_file {
-            Some(file) => file.read(self.ns, self.pos, buf)?,
-            None => found.node.ok_or(Error::Access)?.read(self.pos, buf)?,
+        let (view, found) = self.check()?;
+        let node = found.node.ok_or(Error::Access)?;
+        let n = if node.kind() == Kind::Dir {
+            let mut bytes = Vec::new();
+            for name in self.readdir()? {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(0);
+            }
+            let start = self.pos.min(bytes.len());
+            let n = buf.len().min(bytes.len() - start);
+            buf[..n].copy_from_slice(&bytes[start..start + n]);
+            n
+        } else {
+            node.read(self.pos, buf)?
         };
+        drop(view);
         self.pos += n;
         Ok(n)
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        let found = self.check()?;
-        if let Some(file) = &self.virtual_file {
-            return file.write(self.ns, found.mode, buf);
+        let (view, found) = self.check()?;
+        found.writable()?;
+        match view.grant.backend {
+            Backend::Ram => found.write(self.pos, buf)?,
+            Backend::Proc => procfs::priority(&view.grant, view.tail, buf)?,
+            _ => return Err(Error::Access),
         }
-        found.write(self.pos, buf)?;
         self.pos += buf.len();
         Ok(buf.len())
     }
 
     pub fn readdir(&self) -> Result<Vec<String>> {
-        self.check()?;
-        match &self.virtual_file {
-            Some(file) => file.list(self.ns),
-            None => self.ns.list(&self.path),
+        let (view, _) = self.check()?;
+        match view.grant.backend {
+            Backend::Ns => Ok(view.ns.names()),
+            Backend::Service(_) => Err(Error::Access),
+            _ => view.ns.list(view.path),
         }
     }
 }

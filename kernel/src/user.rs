@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Synchronous user-image execution before process management is available.
+//! Single-CPU user processes. Each entry returns to the kernel CR3 before
+//! dispatch, rotation or teardown.
 use crate::{
     console, elf, hal,
     interrupts::Frame,
     mm::{self, UserSpace},
     sched,
-    syscall::{self, Action},
+    syscall::{self, Files},
     vfs::{self, Kind, Namespace},
 };
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
+use mounty_abi::syscall as abi;
 
 #[derive(Debug, PartialEq, Eq)]
 enum LoadError {
@@ -23,10 +25,11 @@ impl From<vfs::Error> for LoadError {
     }
 }
 
-struct Program {
-    ns: Namespace,
-    memory: UserSpace,
-    frame: Frame,
+pub(crate) struct Program {
+    pub ns: Namespace,
+    pub memory: UserSpace,
+    pub frame: Frame,
+    bytes: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,18 +38,13 @@ enum Stop {
     Fault(u64, u64),
     InvalidReturn,
     Timeout,
+    Removed,
 }
 
 impl Program {
-    fn load(
-        source: &Namespace,
-        path: &str,
-        ctl: &vfs::Handle<'_>,
-        arg: u64,
-    ) -> Result<Self, LoadError> {
-        let ns = ctl.bind_namespace()?;
+    fn load(source: &Namespace, path: &str, ns: Namespace, arg: u64) -> Result<Self, LoadError> {
         let stat = source.stat(path)?;
-        if stat.kind != Kind::File || !(64..=elf::MAX_FILE).contains(&stat.size) {
+        if stat.kind != Kind::File || stat.size < 64 {
             return Err(LoadError::InvalidFile);
         }
         let mut file = source.open(path)?;
@@ -58,9 +56,14 @@ impl Program {
         if file.read(&mut bytes)? != stat.size {
             return Err(LoadError::InvalidFile);
         }
-        let image = elf::parse(&bytes).map_err(LoadError::Elf)?;
+        let image = elf::parse(&bytes).map_err(|error| match error {
+            elf::Error::NoMemory => LoadError::NoMemory,
+            other => LoadError::Elf(other),
+        })?;
         let mut memory = UserSpace::new().ok_or(LoadError::NoMemory)?;
+        let mut bytes = elf::STACK_SIZE;
         for seg in image.segments {
+            bytes += seg.size;
             memory
                 .map(seg.start, seg.size, seg.data, seg.write, seg.exec)
                 .ok_or(LoadError::NoMemory)?;
@@ -76,41 +79,155 @@ impl Program {
             .ok_or(LoadError::NoMemory)?;
         // SysV function entry alignment. A return lands at unmapped page zero.
         let frame = Frame::user(image.entry, elf::STACK_TOP - 8, arg);
-        Ok(Self { ns, memory, frame })
+        Ok(Self {
+            ns,
+            memory,
+            frame,
+            bytes,
+        })
     }
 
-    fn run(&mut self) -> Stop {
-        let mut ticks = 0;
-        // The BSP has one entry stack. IRQ0 may interrupt CPL3, but kernel
-        // scheduling must not run with a user page table installed.
-        hal::without_irqs(|| loop {
-            let frame = &mut self.frame;
+    fn run(self) -> Stop {
+        let mut tasks = Tasks::default();
+        tasks.add(self, 0, &vfs::Group::new()).unwrap();
+        tasks.drain(Some(20), |_, _| {})
+    }
+}
+
+pub(crate) struct Task {
+    pub program: Program,
+    pub files: Files,
+    pub pid: u64,
+    pub group: vfs::Group,
+    ticks: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Tasks {
+    pub hub: syscall::Hub,
+    ready: VecDeque<Task>,
+    next: u64,
+}
+
+impl Tasks {
+    fn add(&mut self, program: Program, parent: u64, group: &vfs::Group) -> Result<u64, isize> {
+        // Reserve room for the new task and the running parent before
+        // publishing a PID. Rotation after a successful spawn cannot allocate.
+        self.ready.try_reserve(2).map_err(|_| abi::ENOMEM)?;
+        let pid = self
+            .next
+            .checked_add(1)
+            .filter(|n| *n <= isize::MAX as u64)
+            .ok_or(abi::EAGAIN)?;
+        group
+            .insert(pid, parent, program.bytes)
+            .map_err(syscall::errno)?;
+        self.next = pid;
+        self.ready.push_back(Task {
+            program,
+            pid,
+            files: Files::default(),
+            group: group.clone(),
+            ticks: 0,
+        });
+        Ok(pid)
+    }
+
+    pub fn spawn(
+        &mut self,
+        parent: u64,
+        group: &vfs::Group,
+        source: &Namespace,
+        ns: Namespace,
+        path: &str,
+        args: &[u8],
+    ) -> Result<u64, isize> {
+        let argc = args.iter().filter(|&&b| b == 0).count();
+        let mut program = Program::load(source, path, ns, argc as u64).map_err(|e| match e {
+            LoadError::Fs(e) => syscall::errno(e),
+            LoadError::NoMemory => abi::ENOMEM,
+            _ => abi::EINVAL,
+        })?;
+        let addr = (elf::STACK_TOP - args.len()) & !15;
+        if !args.is_empty() {
+            program.memory.copy_out(addr, args).ok_or(abi::EFAULT)?;
+            program.frame.rsi = addr as u64;
+            program.frame.rdx = args.len() as u64;
+        }
+        program.frame.rsp = (addr - 8) as u64;
+        self.add(program, parent, group)
+    }
+
+    fn slice(&mut self, task: &mut Task, limit: Option<u64>) -> Option<Stop> {
+        let Some(mut quantum) = task.group.quantum(task.pid) else {
+            return Some(Stop::Removed);
+        };
+        let program = &mut task.program;
+        program.memory.revalidate();
+        if !task.files.resume(&mut program.memory, &mut program.frame) {
+            return None;
+        }
+        // Bound syscall-heavy slices even if a pending PIT IRQ is delayed.
+        for _ in 0..32 {
+            let frame = &mut task.program.frame;
             if frame.cs != 0x33 || frame.ss != 0x2b || frame.rip >= 1 << 47 || frame.rsp >= 1 << 47
             {
-                return Stop::InvalidReturn;
+                return Some(Stop::InvalidReturn);
             }
-            // Preserve arithmetic flags and DF, force IF, clear IOPL/NT/TF.
             frame.flags = (frame.flags & 0xcd5) | 0x202;
-            // SAFETY: private live root, canonical lower-half addresses and
-            // fixed user selectors. Every trap restores the kernel CR3 first.
-            unsafe { hal::user_enter(self.memory.root(), frame) };
+            // SAFETY: private live root and canonical lower-half frame. No
+            // nested user entry. Every trap first restores the kernel CR3.
+            unsafe { hal::user_enter(task.program.memory.root(), frame) };
             match frame.vector {
-                256 => match syscall::dispatch(frame, &mut self.memory, &self.ns) {
-                    Action::Return(result) => frame.rax = result as u64,
-                    Action::Exit(code) => return Stop::Exit(code),
-                },
+                256 if frame.rax == abi::Call::Exit as u64 => {
+                    return Some(Stop::Exit(frame.rdi as i32))
+                }
+                256 => {
+                    let removing = frame.rax == abi::Call::Remove as u64;
+                    let result = syscall::dispatch(task, self).unwrap_or_else(|e| e);
+                    task.program.frame.rax = result as u64;
+                    if removing && task.group.quantum(task.pid).is_none() {
+                        return Some(Stop::Removed);
+                    }
+                    if task.files.waiting() || result == abi::EAGAIN {
+                        return None;
+                    }
+                    task.program.memory.revalidate();
+                }
                 32 => {
-                    // SAFETY: IRQ0 was acknowledged by the CPU on entry.
+                    // SAFETY: the CPU entered through IRQ0, with interrupts masked.
                     unsafe { hal::timer_eoi() };
                     sched::tick();
-                    ticks += 1;
-                    if ticks >= 20 {
-                        return Stop::Timeout;
+                    task.ticks += 1;
+                    if limit.is_some_and(|max| task.ticks >= max) {
+                        return Some(Stop::Timeout);
+                    }
+                    quantum -= 1;
+                    if quantum == 0 {
+                        return None;
                     }
                 }
-                vector => return Stop::Fault(vector, frame.error),
+                vector => return Some(Stop::Fault(vector, frame.error)),
             }
-        })
+        }
+        None
+    }
+
+    fn drain(&mut self, limit: Option<u64>, mut observe: impl FnMut(u64, &Stop)) -> Stop {
+        let mut first = None;
+        while let Some(mut task) = self.ready.pop_front() {
+            let result = hal::without_irqs(|| self.slice(&mut task, limit));
+            if let Some(stop) = result {
+                task.group.retire(task.pid);
+                observe(task.pid, &stop);
+                if task.pid == 1 {
+                    first = Some(stop);
+                }
+            } else {
+                self.ready.push_back(task);
+            }
+        }
+        first.expect("initial task")
     }
 }
 
@@ -128,27 +245,25 @@ pub fn init(ns: &Namespace) {
     );
     console::ok();
     println!("User faults: privilege, supervisor, RX, NX, guard and timeout verified");
+    boot_init(ns);
 }
 
 fn exercise(ns: &Namespace) {
     let source = Namespace::bootstrap();
-    let current = ns.open("/ns/self/ctl").unwrap();
+
     source.create("/probe", Kind::File).unwrap();
     source.open("/probe").unwrap().write(PROBE).unwrap();
     // A bad image must fail before any private mappings are published.
     source.create("/invalid", Kind::File).unwrap();
     source.open("/invalid").unwrap().write(&[0; 64]).unwrap();
     assert!(matches!(
-        Program::load(&source, "/invalid", &current, 0),
+        Program::load(&source, "/invalid", ns.bind(0).unwrap(), 0),
         Err(LoadError::Elf(elf::Error::Format))
     ));
-    let load = |ctl: &vfs::Handle<'_>, case| {
-        Program::load(&source, "/probe", ctl, case).expect("ELF load")
-    };
+    let load = |target, case| Program::load(&source, "/probe", target, case).expect("ELF load");
     {
-        let empty = source.open("/ns/new").unwrap();
-        let mut a = load(&current, 0);
-        let mut b = load(&empty, 7);
+        let mut a = load(ns.bind(0).unwrap(), 0);
+        let b = load(Namespace::new(), 7);
         assert_ne!(a.memory.root(), b.memory.root());
         let addr = elf::STACK_TOP - 4098;
         a.memory.copy_out(addr, b"abcd").unwrap();
@@ -172,17 +287,22 @@ fn exercise(ns: &Namespace) {
     {
         // Each image must see a change made after it was loaded.
         // Case 0 requires /ns and case 7 requires ENOENT for the same path.
-        let mut shared = source.open("/ns/new").unwrap();
-        let mut a = load(&shared, 0);
-        shared.write(b"mount /ns /ns 1").unwrap();
-        let mut b = load(&shared, 7);
+        let id = source.ns_create().unwrap();
+        let shared = source.target(id).unwrap();
+        let a = load(source.bind(id).unwrap(), 0);
+        source
+            .mount(&shared, "/ns", "/ns", vfs::Mode::Write)
+            .unwrap();
+        let b = load(source.bind(id).unwrap(), 7);
         assert_eq!(a.run(), Stop::Exit(0));
-        shared.write(b"unmount /ns").unwrap();
-        drop(shared);
+        shared.unmount("/ns").unwrap();
+        source.close_ns(id).unwrap();
         assert_eq!(b.run(), Stop::Exit(0));
         console::ok();
         println!("Ring 3: shared namespace mount and unmount verified");
     }
+    exercise_processes(&source);
+    exercise_resources(&source);
     for (case, expected) in [
         (8, Stop::Exit(37)),
         (1, Stop::Fault(13, 0)),  // HLT at CPL3
@@ -192,6 +312,103 @@ fn exercise(ns: &Namespace) {
         (5, Stop::Timeout),
         (6, Stop::Fault(14, 4)), // unmapped guard
     ] {
-        assert_eq!(load(&current, case).run(), expected, "user case {case}");
+        assert_eq!(
+            load(ns.bind(0).unwrap(), case).run(),
+            expected,
+            "user case {case}"
+        );
     }
+}
+
+fn boot_init(ns: &Namespace) {
+    let image = hal::initial_image().expect("missing or invalid init module");
+    let sys = vfs::Group::new();
+    ns.create("/proc", Kind::Dir).unwrap();
+    sys.publish(ns, "/proc/sys").unwrap();
+    ns.create("/init", Kind::File).unwrap();
+    ns.open("/init").unwrap().write(image).unwrap();
+    let mut tasks = Tasks::default();
+    assert_eq!(
+        tasks.spawn(0, &sys, ns, ns.bind(0).unwrap(), "/init", &[]),
+        Ok(1)
+    );
+    assert_eq!(tasks.drain(None, |_, _| {}), Stop::Exit(0));
+    console::ok();
+    println!("init: boot module ran as PID 1 and exited with status 0");
+}
+
+fn exercise_processes(source: &Namespace) {
+    let (sys, own) = (vfs::Group::new(), vfs::Group::new());
+    let admin = Namespace::new();
+    sys.publish(&admin, "/system").unwrap();
+    source.create("/proc", Kind::Dir).unwrap();
+    admin
+        .mount(source, "/system", "/proc/sys", vfs::Mode::Read)
+        .unwrap();
+    own.publish(source, "/proc/bob").unwrap();
+    let mut tasks = Tasks::default();
+    for (group, case) in [(&sys, 5), (&own, 9)] {
+        let program = Program::load(source, "/probe", source.bind(0).unwrap(), case).unwrap();
+        tasks.add(program, 0, group).unwrap();
+    }
+    let mut seen = 0;
+    tasks.drain(Some(100), |pid, stop| {
+        let expected = match pid {
+            1 => Stop::Timeout,
+            2 | 4 | 7 => Stop::Exit(0),
+            3 => Stop::Removed,
+            5 => Stop::Fault(14, 7),
+            6 => Stop::Fault(14, 4),
+            _ => panic!("unexpected pid {pid}"),
+        };
+        assert_eq!(stop, &expected, "process {pid}");
+        seen |= 1u32 << pid;
+    });
+    assert_eq!(seen, 0b1111_1110);
+    assert_eq!(source.stat("/closing"), Err(vfs::Error::NotFound));
+    assert_eq!(source.stat("/echo"), Err(vfs::Error::NotFound));
+    assert!(source
+        .open("/proc/bob")
+        .unwrap()
+        .readdir()
+        .unwrap()
+        .is_empty());
+    console::ok();
+    println!("Processes: spawn, preemption, /proc permissions and remove verified");
+    console::ok();
+    println!("Memory: anonymous, shared, CoW and mapping revocation verified");
+    console::ok();
+    println!("Services: open, stat, read, write, close and shared buffer verified");
+}
+
+fn exercise_resources(source: &Namespace) {
+    let before = (mm::free_frames(), mm::used_bytes());
+    {
+        let ns = source.clone_ns().unwrap();
+        let program = Program::load(source, "/probe", ns, 10).unwrap();
+        let mut tasks = Tasks::default();
+        tasks.add(program, 0, &vfs::Group::new()).unwrap();
+        let mut count = 0;
+        tasks.drain(Some(200), |pid, result| {
+            if pid == 1 && *result == Stop::Exit(1) {
+                console::ok();
+                println!("Large mmap: ENOMEM and recovery verified");
+            } else {
+                assert_eq!(result, &Stop::Exit(0), "growth probe {pid}");
+                if pid == 1 {
+                    console::ok();
+                    println!("Large mmap: more than 16 MiB verified");
+                }
+            }
+            count += 1;
+        });
+        assert_eq!(count, 21);
+    }
+    assert_eq!(
+        (mm::free_frames(), mm::used_bytes()),
+        before,
+        "growth probe leak"
+    );
+    console::ok();
+    println!("Growth: 21 tasks, 48 FDs, 48 namespaces, 49 mappings and 21 services");
 }

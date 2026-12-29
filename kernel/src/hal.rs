@@ -3,6 +3,7 @@
 use core::fmt;
 
 extern "C" {
+    fn boot_module(size: *mut usize) -> *const u8;
     fn boot_supported() -> bool;
     fn serial_init();
     fn serial_put(byte: u8);
@@ -20,6 +21,17 @@ pub fn init() -> bool {
         serial_init();
         boot_supported()
     }
+}
+
+pub fn initial_image() -> Option<&'static [u8]> {
+    let mut len = 0;
+    // SAFETY: Limine maps modules in the direct map. Frames::from_boot
+    // excludes all module pages from allocation for the lifetime of the OS.
+    let bytes = unsafe { boot_module(&mut len) };
+    if bytes.is_null() || !(64..=isize::MAX as usize).contains(&len) {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(bytes, len) })
 }
 
 pub struct Serial;

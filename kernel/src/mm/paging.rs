@@ -8,6 +8,7 @@ use core::ptr;
 const PRESENT: usize = 1;
 const WRITE: usize = 2;
 const USER: usize = 4;
+const SHARED: usize = 1 << 9; // Software bit. The backing buffer owns this leaf.
 const NX: usize = 1 << 63;
 const PHYS: usize = 0x000f_ffff_ffff_f000;
 const SLOT: usize = 1 << 39;
@@ -16,6 +17,8 @@ pub(super) struct Space {
     root: usize,
     pub base: usize,
     pub frames: Frames,
+    heap_hint: usize,
+    pub stack_floor: usize,
 }
 
 impl Space {
@@ -36,9 +39,19 @@ impl Space {
             .find(|&i| unsafe { dest.add(i).read() } == 0)
             .expect("no free kernel PML4 slot");
         let base = 0xffff_0000_0000_0000 | (slot << 39);
+        // User roots copy the kernel PML4 entry. Keep its child anchored
+        // even while the last heap page and kernel stack are unmapped.
+        let shared = frames.take().expect("no shared kernel page directory");
+        unsafe { dest.add(slot).write(shared | PRESENT | WRITE) };
         unsafe { hal::activate_root(root) };
         assert_eq!(unsafe { hal::active_root() }, root);
-        Self { root, base, frames }
+        Self {
+            root,
+            base,
+            frames,
+            heap_hint: base + PAGE,
+            stack_floor: base + SLOT,
+        }
     }
 
     // The kernel slot and private user trees use only 4 KiB pages.
@@ -73,6 +86,16 @@ impl Space {
     // Only the private kernel slot and fresh user trees are edited. A
     // user subtree needs U/S at every level, with W/X enforced at leaves.
     fn allocate(&mut self, root: usize, address: usize, flags: usize) -> Option<usize> {
+        self.install_leaf(root, address, flags, None)
+    }
+
+    fn install_leaf(
+        &mut self,
+        root: usize,
+        address: usize,
+        flags: usize,
+        backing: Option<usize>,
+    ) -> Option<usize> {
         assert_eq!(address % PAGE, 0);
         let user = flags & USER;
         let mut table = root;
@@ -87,7 +110,13 @@ impl Space {
                 table = e & PHYS;
                 continue;
             }
-            if self.frames.count <= level {
+            if level == 0 {
+                if let Some(frame) = backing {
+                    unsafe { entry.write_volatile(frame | flags | PRESENT | SHARED) };
+                    return Some(frame);
+                }
+            }
+            if self.frames.count <= level + if user != 0 { super::STACK_PAGES } else { 0 } {
                 return None;
             }
             table = self.frames.take().expect("free frame count mismatch");
@@ -100,9 +129,14 @@ impl Space {
     /// SAFETY: no pointer to the unmapped page may be used afterwards.
     pub unsafe fn unmap(&mut self, address: usize) -> bool {
         assert!(address.wrapping_sub(self.base) < SLOT);
+        self.unlink(self.root, address)
+    }
+
+    // Only the kernel slot or an inactive lower-half mapping can be removed.
+    fn unlink(&mut self, root: usize, address: usize) -> bool {
         assert_eq!(address % PAGE, 0);
         let mut path = [ptr::null_mut(); 4];
-        let mut table = self.root;
+        let mut table = root;
         for level in (0..4).rev() {
             let entry = self.entry(table, address, level);
             let e = unsafe { entry.read_volatile() };
@@ -114,7 +148,11 @@ impl Space {
         }
         // Unlink empty tables bottom-up. Invalidate before any frame is reused.
         for (level, entry) in path.into_iter().enumerate() {
-            let physical = unsafe { entry.read_volatile() } & PHYS;
+            if level == 3 && root == self.root {
+                break;
+            }
+            let value = unsafe { entry.read_volatile() };
+            let physical = value & PHYS;
             if level != 0 {
                 let page = (self.frames.offset + physical) as *const usize;
                 if (0..512).any(|i| unsafe { page.add(i).read_volatile() } & PRESENT != 0) {
@@ -124,10 +162,59 @@ impl Space {
             unsafe {
                 entry.write_volatile(0);
                 hal::invalidate_page(address);
-                self.frames.release(physical);
+                if value & SHARED == 0 {
+                    self.frames.release(physical);
+                }
             }
         }
         true
+    }
+
+    // First fit in the kernel slot below the stack guards. Mapping state
+    // is the allocation map. A freed run moves the search cursor back.
+    pub fn heap_pages(&mut self, pages: usize, align: usize) -> Option<usize> {
+        if pages > self.frames.count {
+            return None;
+        }
+        let size = pages.checked_mul(PAGE)?;
+        let mask = align.max(PAGE) - 1;
+        let mut addr = self.heap_hint;
+        loop {
+            addr = addr.checked_add(mask)? & !mask;
+            let end = addr.checked_add(size)?;
+            if end > self.stack_floor {
+                return None;
+            }
+            if let Some(busy) = (addr..end)
+                .step_by(PAGE)
+                .find(|&p| self.translate(p).is_some())
+            {
+                addr = busy + PAGE;
+                if busy == self.heap_hint {
+                    self.heap_hint = addr;
+                }
+                continue;
+            }
+            if !self.map_range(addr, pages) {
+                return None;
+            }
+            if addr == self.heap_hint {
+                self.heap_hint = end;
+            }
+            return Some(addr);
+        }
+    }
+
+    /// SAFETY: this run belongs exclusively to a retired heap allocation.
+    pub unsafe fn release_heap(&mut self, addr: usize, pages: usize) {
+        for i in 0..pages {
+            assert!(unsafe { self.unmap(addr + i * PAGE) });
+        }
+        self.heap_hint = self.heap_hint.min(addr);
+    }
+
+    pub fn slot_end(&self) -> usize {
+        self.base + SLOT
     }
 
     pub fn map_range(&mut self, start: usize, pages: usize) -> bool {

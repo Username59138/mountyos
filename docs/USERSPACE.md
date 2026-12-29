@@ -6,6 +6,8 @@
 
 MountyOS builds each process's environment from the VFS subtrees available to it. For example, a browser receives its program files at `/self/base` and one profile at `/self/data`. Userspace selects the profile, connects services and applies privacy rules.
 
+The implemented [init](../userspace/init/main.rs) currently creates `/apps`, `/cfg`, `/srv`, `/users` and `/tmp` and exits. Session creation and the remaining distribution components below are planned.
+
 ## 1. Distribution components
 
 MountyOS uses Rust for its own userspace. Third-party programs can use any language that supports the Mounty Kernel ABI.
@@ -32,7 +34,9 @@ These paths describe what a process sees. The same path can expose different con
 
 | Path | Purpose |
 | --- | --- |
-| `/sys` | The visible portion of the kernel's virtual filesystem, including process and memory information |
+| `/sys` | Proposed kernel and hardware information |
+| `/ns` | Live filesystem roots for the caller and its accessible child namespaces |
+| `/proc` | Process groups mounted with the access granted to this session |
 | `/srv` | Service endpoints granted to the session or application |
 | `/apps` | Directories for installed programs and accessible profiles |
 | `/cfg` | System configuration |
@@ -40,6 +44,10 @@ These paths describe what a process sees. The same path can expose different con
 | `/self` | The application environment assembled by the launcher |
 
 At startup, `init` grants daemons the resources they need. At sign-in, `login` obtains account information from `userd`, builds the environment and starts a shell or graphical session. Bob's shell expands `~` to `/users/bob`.
+
+In a session for Bob, the launcher can mount the system group at `/proc/sys` with `W_READ` and Bob's group at `/proc/bob` with `W_WRITE`. Other visible groups can be read-only. These names are distribution policy. Group membership follows the parent across `spawn`, independent of the selected namespace. The boot checks construct a sample session, while the real login flow remains open.
+
+A process viewer reads each visible PID's `status`, `memory` and `priority`. Removing `/proc/bob/42` forces termination when permitted. A cooperative shutdown, such as saving a document before quitting, belongs to the application's service protocol. Userspace daemons may still provide their own `ctl` files.
 
 ## 3. Users and privacy
 
@@ -125,7 +133,7 @@ The `-u` flag selects **only the profile**. Bob retains the authority of his own
 For a normal Browser launch in Bob's session, the library takes the following steps.
 
 1. Locate the package and read its manifest from the visible `/apps/Browser/base` subtree.
-2. Create an empty namespace. Mount `/apps/Browser/base` at `/self/base` with `W_READ`.
+2. Call `ns_create()` and create `/ns/<id>/self` with `mkdir`. Mount `/apps/Browser/base` at `/self/base` with `W_READ`.
 3. Mount `/apps/Browser/data/bob` directly at `/self/data` with `W_WRITE`. The application sees no username in that path.
 4. Mount permitted services and documents the user selected. This requires neither the full `/apps` tree nor other profile directories.
 5. Call `spawn` on `/apps/Browser/base/main` in the caller's namespace, passing the prepared namespace and arguments.

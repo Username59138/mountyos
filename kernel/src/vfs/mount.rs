@@ -16,8 +16,16 @@ struct Source {
     id: Rc<()>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Backend {
+    Ram,
+    Ns,
+    Proc,
+    Service(u64),
+}
+
 pub(super) struct Mount {
-    pub control: bool,
+    pub backend: Backend,
     source: Option<Source>,
     mode: Cell<Option<Mode>>,
     live: Cell<bool>,
@@ -75,6 +83,25 @@ impl Lookup {
         self.set(None)
     }
 
+    fn needs_copy(&self) -> bool {
+        let mut own = None;
+        self.writer
+            .layer
+            .borrow()
+            .lookup(&self.path, &mut own, &mut None);
+        own.is_none()
+    }
+
+    #[cfg(not(test))]
+    pub fn copy_up(&self) -> Result<()> {
+        self.writable()?;
+        if self.needs_copy() {
+            let node = self.node.as_ref().ok_or(Error::NotFound)?;
+            self.set(Some(node.write(0, &[], true)?))?;
+        }
+        Ok(())
+    }
+
     pub fn write(&self, pos: usize, buf: &[u8]) -> Result<()> {
         self.writable()?;
         let node = self.node.as_ref().ok_or(Error::NotFound)?;
@@ -84,12 +111,7 @@ impl Lookup {
         if buf.is_empty() {
             return Ok(());
         }
-        let mut own = None;
-        self.writer
-            .layer
-            .borrow()
-            .lookup(&self.path, &mut own, &mut None);
-        let copy = own.is_none();
+        let copy = self.needs_copy();
         let updated = node.write(pos, buf, copy)?;
         if copy {
             self.set(Some(updated))?;
@@ -99,18 +121,18 @@ impl Lookup {
 }
 
 impl Mount {
-    fn new(source: Option<Source>, mode: Option<Mode>, control: bool) -> Rc<Self> {
+    fn new(source: Option<Source>, mode: Option<Mode>, backend: Backend) -> Rc<Self> {
         Rc::new(Self {
             source,
-            control,
+            backend,
             mode: Cell::new(mode),
             live: Cell::new(true),
             layer: RefCell::default(),
         })
     }
 
-    pub fn root(control: bool) -> Rc<Self> {
-        let base = Self::new(None, Some(Mode::Write), control);
+    pub fn root(backend: Backend) -> Rc<Self> {
+        let base = Self::new(None, Some(Mode::Write), backend);
         let root = Node::new(Kind::Dir);
         base.layer.borrow_mut().set("", Some(root.clone()), false);
         // Keep namespace masks separate from the underlying RAM filesystem.
@@ -121,13 +143,13 @@ impl Mount {
                 id: root.id,
             }),
             None,
-            control,
+            backend,
         )
     }
 
     pub fn derive(self: &Rc<Self>, path: &str, mode: Option<Mode>) -> Result<Rc<Self>> {
         // A byte overlay cannot isolate the effects of control commands.
-        if self.control && (mode == Some(Mode::Ram) || !path.is_empty()) {
+        if self.backend != Backend::Ram && (mode == Some(Mode::Ram) || !path.is_empty()) {
             return Err(Error::Access);
         }
         let found = self.lookup(path, None)?;
@@ -151,7 +173,7 @@ impl Mount {
                 id,
             }),
             mode,
-            self.control,
+            self.backend,
         ))
     }
 
@@ -169,6 +191,14 @@ impl Mount {
             current = &src.grant;
         }
         false
+    }
+
+    pub(super) fn base_layer(&self) -> &RefCell<Layer> {
+        let mut root = self;
+        while let Some(src) = &root.source {
+            root = &src.grant;
+        }
+        &root.layer
     }
 
     pub fn detach(&self) {

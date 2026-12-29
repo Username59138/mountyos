@@ -78,18 +78,25 @@ fn rejects_incompatible_images_and_dynamic_loading() {
 }
 
 #[test]
-fn validates_alignment_lengths_and_limits() {
-    for (at, value, expected) in [
-        (112, 3, Format),
-        (72, 255, Format),
-        (104, 0, Bounds),
-        (104, 1 << 25, Limit),
-    ] {
+fn validates_alignment_and_lengths() {
+    for (at, value, expected) in [(112, 3, Format), (72, 255, Format), (104, 0, Bounds)] {
         let mut b = image();
         word(&mut b, at, value);
         assert_eq!(parse(&b).unwrap_err(), expected);
     }
-    assert_eq!(parse(&vec![0; elf::MAX_FILE + 1]).unwrap_err(), Limit);
+}
+
+#[test]
+fn accepts_large_files_segments_and_header_tables() {
+    let mut b = image();
+    b.resize(300 * 1024, 0);
+    word(&mut b, 104, 32 << 20);
+    assert_eq!(parse(&b).unwrap().segments[0].size, 32 << 20);
+    b[56] = 80;
+    word(&mut b, 72, 4096 + 256);
+    b[256] = 0;
+    b[4096 + 256] = 0xc3;
+    assert!(parse(&b).is_ok());
 }
 
 #[test]
