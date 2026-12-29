@@ -9,7 +9,7 @@ use crate::{
     syscall::{self, Files},
     vfs::{self, Kind, Namespace},
 };
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use mounty_abi::syscall as abi;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +39,24 @@ enum Stop {
     InvalidReturn,
     Timeout,
     Removed,
+}
+
+impl Stop {
+    fn reason(&self) -> String {
+        match self {
+            Self::Exit(code) => format!("exit {code}\n"),
+            Self::Fault(vector, error) => format!("fault {vector} {error}\n"),
+            Self::InvalidReturn => String::from("invalid\n"),
+            Self::Timeout => String::from("timeout\n"),
+            Self::Removed => String::from("removed\n"),
+        }
+    }
+}
+
+enum Step {
+    Ran,
+    Blocked,
+    Stop(Stop),
 }
 
 impl Program {
@@ -158,21 +176,21 @@ impl Tasks {
         self.add(program, parent, group)
     }
 
-    fn slice(&mut self, task: &mut Task, limit: Option<u64>) -> Option<Stop> {
+    fn slice(&mut self, task: &mut Task, limit: Option<u64>) -> Step {
         let Some(mut quantum) = task.group.quantum(task.pid) else {
-            return Some(Stop::Removed);
+            return Step::Stop(Stop::Removed);
         };
         let program = &mut task.program;
         program.memory.revalidate();
         if !task.files.resume(&mut program.memory, &mut program.frame) {
-            return None;
+            return Step::Blocked;
         }
         // Bound syscall-heavy slices even if a pending PIT IRQ is delayed.
         for _ in 0..32 {
             let frame = &mut task.program.frame;
             if frame.cs != 0x33 || frame.ss != 0x2b || frame.rip >= 1 << 47 || frame.rsp >= 1 << 47
             {
-                return Some(Stop::InvalidReturn);
+                return Step::Stop(Stop::InvalidReturn);
             }
             frame.flags = (frame.flags & 0xcd5) | 0x202;
             // SAFETY: private live root and canonical lower-half frame. No
@@ -180,17 +198,17 @@ impl Tasks {
             unsafe { hal::user_enter(task.program.memory.root(), frame) };
             match frame.vector {
                 256 if frame.rax == abi::Call::Exit as u64 => {
-                    return Some(Stop::Exit(frame.rdi as i32))
+                    return Step::Stop(Stop::Exit(frame.rdi as i32))
                 }
                 256 => {
                     let removing = frame.rax == abi::Call::Remove as u64;
                     let result = syscall::dispatch(task, self).unwrap_or_else(|e| e);
                     task.program.frame.rax = result as u64;
                     if removing && task.group.quantum(task.pid).is_none() {
-                        return Some(Stop::Removed);
+                        return Step::Stop(Stop::Removed);
                     }
                     if task.files.waiting() || result == abi::EAGAIN {
-                        return None;
+                        return Step::Ran;
                     }
                     task.program.memory.revalidate();
                 }
@@ -200,31 +218,52 @@ impl Tasks {
                     sched::tick();
                     task.ticks += 1;
                     if limit.is_some_and(|max| task.ticks >= max) {
-                        return Some(Stop::Timeout);
+                        return Step::Stop(Stop::Timeout);
                     }
                     quantum -= 1;
                     if quantum == 0 {
-                        return None;
+                        return Step::Ran;
                     }
                 }
-                vector => return Some(Stop::Fault(vector, frame.error)),
+                36 => {
+                    console::poll_input();
+                    // SAFETY: the CPU entered through IRQ4, with interrupts masked.
+                    unsafe { hal::timer_eoi() };
+                }
+                vector => return Step::Stop(Stop::Fault(vector, frame.error)),
             }
         }
-        None
+        Step::Ran
     }
 
     fn drain(&mut self, limit: Option<u64>, mut observe: impl FnMut(u64, &Stop)) -> Stop {
         let mut first = None;
+        let mut blocked = 0usize;
         while let Some(mut task) = self.ready.pop_front() {
-            let result = hal::without_irqs(|| self.slice(&mut task, limit));
-            if let Some(stop) = result {
-                task.group.retire(task.pid);
-                observe(task.pid, &stop);
-                if task.pid == 1 {
-                    first = Some(stop);
+            match hal::without_irqs(|| self.slice(&mut task, limit)) {
+                Step::Stop(stop) => {
+                    blocked = 0;
+                    task.group.retire(task.pid, &stop.reason());
+                    observe(task.pid, &stop);
+                    if task.pid == 1 {
+                        first = Some(stop);
+                    }
                 }
-            } else {
-                self.ready.push_back(task);
+                Step::Ran => {
+                    blocked = 0;
+                    self.ready.push_back(task);
+                }
+                Step::Blocked => {
+                    self.ready.push_back(task);
+                    blocked += 1;
+                    if blocked >= self.ready.len() {
+                        blocked = 0;
+                        if !console::has_input() {
+                            // SAFETY: IDT and PIC are live, outside any critical section.
+                            unsafe { hal::wait_interrupt() };
+                        }
+                    }
+                }
             }
         }
         first.expect("initial task")
@@ -325,6 +364,7 @@ fn boot_init(ns: &Namespace) {
     let sys = vfs::Group::new();
     ns.create("/proc", Kind::Dir).unwrap();
     sys.publish(ns, "/proc/sys").unwrap();
+    ns.console("/cons").unwrap();
     ns.create("/init", Kind::File).unwrap();
     ns.open("/init").unwrap().write(image).unwrap();
     let mut tasks = Tasks::default();
@@ -346,6 +386,7 @@ fn exercise_processes(source: &Namespace) {
         .mount(source, "/system", "/proc/sys", vfs::Mode::Read)
         .unwrap();
     own.publish(source, "/proc/bob").unwrap();
+    source.console("/cons").unwrap();
     let mut tasks = Tasks::default();
     for (group, case) in [(&sys, 5), (&own, 9)] {
         let program = Program::load(source, "/probe", source.bind(0).unwrap(), case).unwrap();
@@ -355,16 +396,17 @@ fn exercise_processes(source: &Namespace) {
     tasks.drain(Some(100), |pid, stop| {
         let expected = match pid {
             1 => Stop::Timeout,
-            2 | 4 | 7 => Stop::Exit(0),
-            3 => Stop::Removed,
+            2 | 4 | 7 | 9 => Stop::Exit(0),
+            3 | 10 => Stop::Removed,
             5 => Stop::Fault(14, 7),
             6 => Stop::Fault(14, 4),
+            8 => Stop::Exit(42),
             _ => panic!("unexpected pid {pid}"),
         };
         assert_eq!(stop, &expected, "process {pid}");
         seen |= 1u32 << pid;
     });
-    assert_eq!(seen, 0b1111_1110);
+    assert_eq!(seen, 0b111_1111_1110);
     assert_eq!(source.stat("/closing"), Err(vfs::Error::NotFound));
     assert_eq!(source.stat("/echo"), Err(vfs::Error::NotFound));
     assert!(source

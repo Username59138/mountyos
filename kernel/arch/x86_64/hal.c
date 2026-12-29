@@ -49,7 +49,7 @@ void serial_init(void) {
     outb(COM1 + 1, 0);
     outb(COM1 + 3, 3);      /* 8N1 */
     outb(COM1 + 2, 0xc7);
-    outb(COM1 + 4, 3);
+    outb(COM1 + 4, 0x0b);   /* DTR, RTS, OUT2 (IRQ enable) */
 }
 
 void serial_put(uint8_t byte) {
@@ -116,7 +116,6 @@ void screen_scroll(uint32_t top, uint32_t end, uint32_t rows, uint32_t bg) {
 int serial_read(void) {
     uint8_t status = inb(COM1 + 5);
     if (status != 0xff && (status & 1)) return inb(COM1);
-    __asm__ volatile ("pause");
     return -1;
 }
 
@@ -160,6 +159,12 @@ void timer_init(void) {
     outb(0x43, 0x34);
     outb(0x40, divisor & 0xff);
     outb(0x40, divisor >> 8);
-    outb(0x21, 0xfe);
+    // Enable COM1 received-data interrupt (IRQ4) after draining stale input.
+    if (inb(COM1 + 5) != 0xff) {
+        while (inb(COM1 + 5) & 1) (void)inb(COM1);
+        outb(COM1 + 1, 0x01);
+    }
+    // Unmask IRQ0 (PIT) and IRQ4 (COM1).
+    outb(0x21, 0xee);
 }
 void timer_eoi(void) { outb(0x20, 0x20); }

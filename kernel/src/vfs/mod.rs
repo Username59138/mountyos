@@ -323,6 +323,10 @@ impl Namespace {
         self.install(path, Mount::root(Backend::Service(id)))
     }
 
+    pub fn console(&self, path: &str) -> Result<()> {
+        self.install(path, Mount::root_file(Backend::Cons))
+    }
+
     fn list(&self, path: &str) -> Result<Vec<String>> {
         self.directory(path)?;
         let (grant, tail) = self.route(path);
@@ -354,6 +358,16 @@ impl Namespace {
 
     pub fn open(&self, path: &str) -> Result<Handle> {
         let view = self.locate(key(path)?)?;
+        if let Some(wait) = procfs::open_wait(&view)? {
+            return Ok(Handle {
+                ns: self.clone(),
+                path: path.into(),
+                route: view.route,
+                id: Rc::new(()),
+                pos: 0,
+                wait: Some(wait),
+            });
+        }
         let found = view.lookup()?;
         let node = found.node.ok_or(Error::NotFound)?;
         Ok(Handle {
@@ -362,6 +376,7 @@ impl Namespace {
             route: view.route,
             id: node.id,
             pos: 0,
+            wait: None,
         })
     }
 }
@@ -374,10 +389,14 @@ pub struct Handle {
     route: Vec<Rc<Mount>>,
     id: Rc<()>,
     pos: usize,
+    wait: Option<procfs::Waiter>,
 }
 
 impl Handle {
     fn check(&self) -> Result<(nsfs::View<'_>, Lookup)> {
+        if self.wait.is_some() {
+            return Err(Error::Access);
+        }
         let view = self
             .ns
             .locate(key(&self.path)?)
@@ -400,6 +419,53 @@ impl Handle {
             return Err(Error::Access);
         }
         Ok((view, found))
+    }
+
+    pub fn is_wait(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    pub fn try_wait(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        let Some(wait) = &self.wait else {
+            return Err(Error::Invalid);
+        };
+        let split = self.path.len() - wait.tail_len;
+        let (mount_path, tail) = self.path.split_at(split);
+        let view = self
+            .ns
+            .locate(key(mount_path)?)
+            .map_err(|_| Error::Access)?;
+        if self.route.len() != view.route.len()
+            || !self
+                .route
+                .iter()
+                .zip(&view.route)
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+        {
+            return Err(Error::Access);
+        }
+        if view.lookup().map_err(|_| Error::Access)?.node.is_none() || view.grant.is_masked(tail) {
+            return Err(Error::Access);
+        }
+        let done = wait.done.borrow();
+        let Some(status) = done.as_deref() else {
+            return Ok(None);
+        };
+        let bytes = status.as_bytes();
+        let start = self.pos.min(bytes.len());
+        let n = buf.len().min(bytes.len() - start);
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        drop(done);
+        self.pos += n;
+        Ok(Some(n))
+    }
+
+    pub fn console(&self) -> Result<Option<Mode>> {
+        if self.wait.is_some() {
+            return Ok(None);
+        }
+        let (view, found) = self.check()?;
+        Ok((view.grant.backend == Backend::Cons).then_some(found.mode))
     }
 
     #[cfg(not(test))]
@@ -429,6 +495,9 @@ impl Handle {
     }
 
     pub fn service(&self) -> Result<Option<(u64, &str, Mode)>> {
+        if self.wait.is_some() {
+            return Ok(None);
+        }
         let (view, found) = self.check()?;
         Ok(match view.grant.backend {
             Backend::Service(id) => Some((id, view.tail, found.mode)),
@@ -437,7 +506,16 @@ impl Handle {
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.wait.is_some() {
+            return self.try_wait(buf)?.ok_or(Error::Busy);
+        }
         let (view, found) = self.check()?;
+        if view.grant.backend == Backend::Cons {
+            #[cfg(not(test))]
+            return Ok(crate::console::read_input(buf));
+            #[cfg(test)]
+            return Ok(0);
+        }
         let node = found.node.ok_or(Error::Access)?;
         let n = if node.kind() == Kind::Dir {
             let mut bytes = Vec::new();
@@ -463,6 +541,11 @@ impl Handle {
         match view.grant.backend {
             Backend::Ram => found.write(self.pos, buf)?,
             Backend::Proc => procfs::priority(&view.grant, view.tail, buf)?,
+            Backend::Cons => {
+                #[cfg(not(test))]
+                crate::console::write_bytes(buf);
+                return Ok(buf.len());
+            }
             _ => return Err(Error::Access),
         }
         self.pos += buf.len();

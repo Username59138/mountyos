@@ -422,7 +422,7 @@ fn proc_membership_and_authority_follow_mounts() {
     user.unmount("/proc/sys/1").unwrap();
     assert_eq!(user.stat("/proc/sys/1"), Err(NotFound));
     assert_eq!(sys.quantum(1), Some(1));
-    sys.retire(1);
+    sys.retire(1, "exit 0\n");
     assert_eq!(sys.quantum(1), None);
 }
 
@@ -494,4 +494,78 @@ fn multiple_bindings_revalidate_handles_after_a_shared_table_change() {
     a.mount(&a, "/file", "/alias", Write).unwrap();
     assert_eq!(opened.read(&mut [0]), Err(Access));
     assert_eq!(b.stat("/alias").unwrap().mode, Write);
+}
+
+#[test]
+fn proc_reparents_orphans_and_delivers_wait_status() {
+    let ns = Namespace::bootstrap();
+    let group = vfs::Group::new();
+    ns.create("/proc", Dir).unwrap();
+    group.publish(&ns, "/proc/sys").unwrap();
+    group.insert(1, 0, 4096).unwrap();
+    group.insert(2, 1, 4096).unwrap();
+    group.insert(3, 2, 4096).unwrap();
+    group.insert(4, 1, 4096).unwrap();
+
+    assert_eq!(ns.stat("/proc/sys/3/wait").unwrap().mode, Read);
+    assert_eq!(ns.remove("/proc/sys/3/wait"), Err(Access));
+    let mut w3 = ns.open("/proc/sys/3/wait").unwrap();
+    assert!(w3.is_wait());
+    assert_eq!(w3.write(b"x"), Err(Access));
+    let mut buf = [0u8; 32];
+    assert_eq!(w3.try_wait(&mut buf), Ok(None));
+
+    // Retiring PID 2 reparents its live child PID 3 to PID 1.
+    group.retire(2, "exit 0\n");
+    assert_eq!(get(&ns, "/proc/sys/3/status"), b"pid 3\nparent 1\n");
+
+    // Race-free wait: opening wait after exit still delivers the status once.
+    let mut w2 = ns.open("/proc/sys/2/wait").unwrap();
+    assert_eq!(w2.try_wait(&mut buf), Ok(Some(7)));
+    assert_eq!(&buf[..7], b"exit 0\n");
+    assert_eq!(w2.try_wait(&mut buf), Ok(Some(0)));
+    assert!(ns.open("/proc/sys/2/wait").is_err());
+
+    // Pre-opened waiter receives exit status when PID 3 retires.
+    group.retire(3, "exit 42\n");
+    assert_eq!(w3.try_wait(&mut buf), Ok(Some(8)));
+    assert_eq!(&buf[..8], b"exit 42\n");
+    assert_eq!(w3.try_wait(&mut buf), Ok(Some(0)));
+
+    // Revocation and masking invalidate active wait handles.
+    let id = ns.ns_create().unwrap();
+    let child = ns.target(id).unwrap();
+    ns.mount(&child, "/proc/sys", "/p", Read).unwrap();
+    let mut w4_alias = ns.open("/ns/1/p/4/wait").unwrap();
+    let mut w4_masked = child.open("/p/4/wait").unwrap();
+    child.unmount("/p/4").unwrap();
+    assert_eq!(w4_masked.try_wait(&mut buf), Err(Access));
+    ns.close_ns(id).unwrap();
+    assert_eq!(w4_alias.try_wait(&mut buf), Err(Access));
+}
+
+#[test]
+fn console_mount_enforces_modes_and_revocation() {
+    let ns = Namespace::new();
+    ns.console("/cons").unwrap();
+    let st = ns.stat("/cons").unwrap();
+    assert_eq!(st.kind, File);
+    assert_eq!(st.mode, Write);
+
+    let child = Namespace::new();
+    child.create("/io", Dir).unwrap();
+    ns.mount(&child, "/cons", "/io/stdin", Read).unwrap();
+    ns.mount(&child, "/cons", "/io/stdout", Write).unwrap();
+    assert_eq!(ns.mount(&child, "/cons", "/io/cow", Ram), Err(Access));
+
+    let mut stdin = child.open("/io/stdin").unwrap();
+    let mut stdout = child.open("/io/stdout").unwrap();
+    assert_eq!(stdin.console(), Ok(Some(Read)));
+    assert_eq!(stdout.console(), Ok(Some(Write)));
+    assert_eq!(stdin.write(b"no"), Err(Access));
+    assert_eq!(stdout.write(b"ok"), Ok(2));
+
+    ns.unmount("/cons").unwrap();
+    assert_eq!(stdin.console(), Err(Access));
+    assert_eq!(stdout.write(b"no"), Err(Access));
 }

@@ -128,7 +128,9 @@ impl View<'_> {
         let mut found = self.ns.walk(base)?;
         if self.readonly
             || (self.grant.backend == Backend::Proc
-                && (self.tail.ends_with("/status") || self.tail.ends_with("/memory")))
+                && (self.tail.ends_with("/status")
+                    || self.tail.ends_with("/memory")
+                    || self.tail.ends_with("/wait")))
         {
             found.mode = Mode::Read;
         }

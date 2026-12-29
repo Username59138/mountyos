@@ -21,6 +21,7 @@ pub(super) enum Backend {
     Ram,
     Ns,
     Proc,
+    Cons,
     Service(u64),
 }
 
@@ -30,6 +31,7 @@ pub(super) struct Mount {
     mode: Cell<Option<Mode>>,
     live: Cell<bool>,
     layer: RefCell<Layer>,
+    proc: Option<Rc<RefCell<super::procfs::State>>>,
 }
 
 pub(super) struct Lookup {
@@ -121,19 +123,29 @@ impl Lookup {
 }
 
 impl Mount {
-    fn new(source: Option<Source>, mode: Option<Mode>, backend: Backend) -> Rc<Self> {
+    fn new(
+        source: Option<Source>,
+        mode: Option<Mode>,
+        backend: Backend,
+        proc: Option<Rc<RefCell<super::procfs::State>>>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             source,
             backend,
             mode: Cell::new(mode),
             live: Cell::new(true),
             layer: RefCell::default(),
+            proc,
         })
     }
 
-    pub fn root(backend: Backend) -> Rc<Self> {
-        let base = Self::new(None, Some(Mode::Write), backend);
-        let root = Node::new(Kind::Dir);
+    fn root_with(
+        backend: Backend,
+        kind: Kind,
+        proc: Option<Rc<RefCell<super::procfs::State>>>,
+    ) -> Rc<Self> {
+        let base = Self::new(None, Some(Mode::Write), backend, proc.clone());
+        let root = Node::new(kind);
         base.layer.borrow_mut().set("", Some(root.clone()), false);
         // Keep namespace masks separate from the underlying RAM filesystem.
         Self::new(
@@ -144,7 +156,24 @@ impl Mount {
             }),
             None,
             backend,
+            proc,
         )
+    }
+
+    pub fn root(backend: Backend) -> Rc<Self> {
+        Self::root_with(backend, Kind::Dir, None)
+    }
+
+    pub fn root_file(backend: Backend) -> Rc<Self> {
+        Self::root_with(backend, Kind::File, None)
+    }
+
+    pub fn root_proc(state: Rc<RefCell<super::procfs::State>>) -> Rc<Self> {
+        Self::root_with(Backend::Proc, Kind::Dir, Some(state))
+    }
+
+    pub fn proc_state(&self) -> Option<&Rc<RefCell<super::procfs::State>>> {
+        self.proc.as_ref()
     }
 
     pub fn derive(self: &Rc<Self>, path: &str, mode: Option<Mode>) -> Result<Rc<Self>> {
@@ -174,6 +203,7 @@ impl Mount {
             }),
             mode,
             self.backend,
+            self.proc.clone(),
         ))
     }
 
@@ -209,6 +239,20 @@ impl Mount {
     }
     pub fn restrict(&self) {
         self.mode.set(Some(Mode::Read));
+    }
+
+    pub fn is_masked(self: &Rc<Self>, path: &str) -> bool {
+        let mut cursor = self;
+        let mut key = String::from(path);
+        let mut dummy = None;
+        while let Some(source) = &cursor.source {
+            if cursor.layer.borrow().lookup(&key, &mut dummy, &mut None) {
+                return true;
+            }
+            key.insert_str(0, &source.path);
+            cursor = &source.grant;
+        }
+        false
     }
 
     pub fn lookup(self: &Rc<Self>, path: &str, names: Option<&mut Vec<String>>) -> Result<Lookup> {

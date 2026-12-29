@@ -127,6 +127,16 @@ impl Node {
             data: Some(target),
         })
     }
+
+    pub fn replace(&self, bytes: &[u8]) -> Result<()> {
+        let mut out = self.data.as_ref().ok_or(Error::IsDir)?.borrow_mut();
+        out.bytes.clear();
+        out.bytes
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| Error::NoSpace)?;
+        out.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
 }
 
 enum Change {

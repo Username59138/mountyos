@@ -149,9 +149,15 @@ extern "C" fn interrupt_dispatch(stack: *mut Frame) -> *mut Frame {
             stack
         }
         32 => {
-            // SAFETY: only IRQ0 is unmasked. EOI before switching stacks.
+            // SAFETY: only IRQ0 and IRQ4 are unmasked. EOI before switching stacks.
             unsafe { hal::timer_eoi() };
             crate::sched::switch(stack, false)
+        }
+        36 => {
+            crate::console::poll_input();
+            // SAFETY: IRQ4 is on the master 8259 PIC.
+            unsafe { hal::timer_eoi() };
+            stack
         }
         0xf0 => crate::sched::switch(stack, true),
         _ => exception(frame),

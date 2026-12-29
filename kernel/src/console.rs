@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Synchronous early console. A nested print can always fall back to COM1.
-use crate::{display::Tty, hal, hal::Serial};
+use crate::{display::Tty, hal, hal::Serial, sync::IrqCell};
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
@@ -63,6 +63,59 @@ pub fn print(args: fmt::Arguments<'_>) {
     });
 }
 
+pub fn write_bytes(bytes: &[u8]) {
+    hal::without_irqs(|| {
+        for chunk in bytes.utf8_chunks() {
+            let _ = Output.write_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                let _ = Output.write_str("?");
+            }
+        }
+    });
+}
+
+struct Input {
+    buf: [u8; 256],
+    head: usize,
+    tail: usize,
+}
+
+static INPUT: IrqCell<Input> = IrqCell::new(Input {
+    buf: [0; 256],
+    head: 0,
+    tail: 0,
+});
+
+pub fn poll_input() {
+    INPUT.with(|q| {
+        while let Some(byte) = hal::read_byte() {
+            let next = (q.tail + 1) % q.buf.len();
+            if next != q.head {
+                q.buf[q.tail] = byte;
+                q.tail = next;
+            }
+        }
+    });
+}
+
+pub fn has_input() -> bool {
+    poll_input();
+    INPUT.with(|q| q.head != q.tail)
+}
+
+pub fn read_input(out: &mut [u8]) -> usize {
+    poll_input();
+    INPUT.with(|q| {
+        let mut count = 0;
+        while count < out.len() && q.head != q.tail {
+            out[count] = q.buf[q.head];
+            q.head = (q.head + 1) % q.buf.len();
+            count += 1;
+        }
+        count
+    })
+}
+
 pub fn ok() {
     hal::without_irqs(|| {
         let _ = Serial.write_str("[ok] ");
@@ -103,10 +156,14 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
 pub fn echo() -> ! {
     println!("Serial echo on COM1. Press Ctrl-D to halt.");
     let mut cr = false;
+    let mut byte = [0u8; 1];
     loop {
-        let Some(byte) = hal::read_byte() else {
+        if read_input(&mut byte) == 0 {
+            // SAFETY: IDT and PIC are live, outside any critical section.
+            unsafe { hal::wait_interrupt() };
             continue;
-        };
+        }
+        let byte = byte[0];
         match byte {
             4 => {
                 println!("\nEnd of input. CPU halted.");

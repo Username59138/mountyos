@@ -1,47 +1,115 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The scheduler owns membership. Only a group mount grants process access.
-use super::{Backend, Error, Kind, Mount, Namespace, Node, Result};
-use alloc::{format, rc::Rc};
+use super::{nsfs, Backend, Error, Kind, Mount, Namespace, Node, Result};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    format,
+    rc::Rc,
+    string::String,
+};
+use core::cell::RefCell;
+
+const MAX_EXITED: usize = 64;
+
+struct Live {
+    parent: u64,
+    status: Node,
+    done: Rc<RefCell<Option<String>>>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    live: BTreeMap<u64, Live>,
+    exited: VecDeque<(u64, u64, Rc<RefCell<Option<String>>>)>,
+}
 
 #[derive(Clone)]
-pub struct Group(Rc<Mount>);
+pub(super) struct Waiter {
+    pub done: Rc<RefCell<Option<String>>>,
+    pub tail_len: usize,
+}
+
+#[derive(Clone)]
+pub struct Group {
+    mount: Rc<Mount>,
+    state: Rc<RefCell<State>>,
+}
 
 impl Group {
     pub fn new() -> Self {
-        Self(Mount::root(Backend::Proc))
+        let state = Rc::new(RefCell::new(State::default()));
+        Self {
+            mount: Mount::root_proc(state.clone()),
+            state,
+        }
     }
 
     pub fn publish(&self, ns: &Namespace, path: &str) -> Result<()> {
-        ns.install(path, self.0.derive("", None)?)
+        ns.install(path, self.mount.derive("", None)?)
     }
 
     pub fn insert(&self, pid: u64, parent: u64, bytes: usize) -> Result<()> {
         let path = format!("/{pid}");
-        if self.0.lookup(&path, None)?.node.is_some() {
+        if self.mount.lookup(&path, None)?.node.is_some() {
             return Err(Error::Exists);
         }
         let status = file(format!("pid {pid}\nparent {parent}\n").as_bytes())?;
         let memory = file(format!("{bytes}\n").as_bytes())?;
         let priority = file(b"1\n")?;
-        let mut layer = self.0.base_layer().borrow_mut();
+        let wait = Node::new(Kind::File);
+        let done = Rc::new(RefCell::new(None));
+        self.state.borrow_mut().live.insert(
+            pid,
+            Live {
+                parent,
+                status: status.clone(),
+                done,
+            },
+        );
+        let mut layer = self.mount.base_layer().borrow_mut();
         layer.set(&path, Some(Node::new(Kind::Dir)), false);
         for (name, node) in [
             ("status", status),
             ("memory", memory),
             ("priority", priority),
+            ("wait", wait),
         ] {
             layer.set(&format!("{path}/{name}"), Some(node), false);
         }
         Ok(())
     }
 
-    pub fn retire(&self, pid: u64) {
-        self.0.base_layer().borrow_mut().unlink(&format!("/{pid}"));
+    pub fn retire(&self, pid: u64, reason: &str) {
+        self.mount
+            .base_layer()
+            .borrow_mut()
+            .unlink(&format!("/{pid}"));
+        let mut state = self.state.borrow_mut();
+        let Some(entry) = state.live.remove(&pid) else {
+            return;
+        };
+        *entry.done.borrow_mut() = Some(String::from(reason));
+        state.exited.retain(|(_, parent, _)| *parent != pid);
+        let adopter = if state.live.contains_key(&1) { 1 } else { 0 };
+        for (&child_pid, child) in state.live.iter_mut() {
+            if child.parent == pid {
+                child.parent = adopter;
+                let text = format!("pid {child_pid}\nparent {adopter}\n");
+                let _ = child.status.replace(text.as_bytes());
+            }
+        }
+        if entry.parent != 0 && state.live.contains_key(&entry.parent) {
+            state.exited.retain(|(id, _, _)| *id != pid);
+            if state.exited.len() >= MAX_EXITED {
+                state.exited.pop_front();
+            }
+            state.exited.push_back((pid, entry.parent, entry.done));
+        }
     }
 
     pub fn quantum(&self, pid: u64) -> Option<u8> {
         let node = self
-            .0
+            .mount
             .lookup(&format!("/{pid}/priority"), None)
             .ok()?
             .node?;
@@ -53,6 +121,44 @@ impl Group {
 
 fn file(bytes: &[u8]) -> Result<Node> {
     Node::new(Kind::File).write(0, bytes, false)
+}
+
+fn parse_wait_pid(tail: &str) -> Option<u64> {
+    let digits = tail.strip_prefix('/')?.strip_suffix("/wait")?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+pub(super) fn open_wait(view: &nsfs::View<'_>) -> Result<Option<Waiter>> {
+    if view.grant.backend != Backend::Proc {
+        return Ok(None);
+    }
+    let Some(pid) = parse_wait_pid(view.tail) else {
+        return Ok(None);
+    };
+    let mount_path = &view.path[..view.path.len() - view.tail.len()];
+    view.ns.walk(mount_path)?.node.ok_or(Error::NotFound)?;
+    if view.grant.is_masked(view.tail) {
+        return Err(Error::NotFound);
+    }
+    let state = view.grant.proc_state().ok_or(Error::NotFound)?;
+    if let Some(live) = state.borrow().live.get(&pid) {
+        return Ok(Some(Waiter {
+            done: live.done.clone(),
+            tail_len: view.tail.len(),
+        }));
+    }
+    let mut state = state.borrow_mut();
+    if let Some(index) = state.exited.iter().position(|(id, _, _)| *id == pid) {
+        let (_, _, done) = state.exited.remove(index).unwrap();
+        return Ok(Some(Waiter {
+            done,
+            tail_len: view.tail.len(),
+        }));
+    }
+    Err(Error::NotFound)
 }
 
 pub(super) fn remove(grant: &Mount, tail: &str) -> Result<()> {

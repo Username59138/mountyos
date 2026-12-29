@@ -42,6 +42,16 @@ pub extern "C" fn _start(case: usize, args: usize, size: usize) -> ! {
                 }
                 exit(0)
             }
+            (1, b"exit42\0") => exit(42),
+            (1, b"orphan_parent\0") => {
+                if spawn(0, b"orphan_child\0") != 10 {
+                    exit(91);
+                }
+                exit(0)
+            }
+            (1, b"orphan_child\0") => loop {
+                core::hint::spin_loop();
+            },
             _ => exit(90),
         }
     }
@@ -377,6 +387,72 @@ fn parent() -> ! {
         break;
     }
     close(server);
+    // Blocking /proc/.../wait receives child exit status.
+    if spawn(0, b"exit42\0") != 8 {
+        exit(76);
+    }
+    let w8 = open("/proc/bob/8/wait", false);
+    let mut status = [0u8; 32];
+    let n = read(w8, &mut status);
+    if n != 8 || &status[..8] != b"exit 42\n" || read(w8, &mut status) != 0 {
+        exit(77);
+    }
+    close(w8);
+    // Orphan reparenting and blocking wait on forced removal.
+    if spawn(0, b"orphan_parent\0") != 9 {
+        exit(78);
+    }
+    let w9 = open("/proc/bob/9/wait", false);
+    let n = read(w9, &mut status);
+    if n != 7 || &status[..7] != b"exit 0\n" {
+        exit(79);
+    }
+    close(w9);
+    let s10 = open("/proc/bob/10/status", false);
+    let n = read(s10, &mut status);
+    if n != 16 || &status[..16] != b"pid 10\nparent 0\n" {
+        exit(92);
+    }
+    close(s10);
+    let w10 = open("/proc/bob/10/wait", false);
+    check(named(Call::Remove, "/proc/bob/10", 0), 93);
+    let n = read(w10, &mut status);
+    if n != 8 || &status[..8] != b"removed\n" {
+        exit(94);
+    }
+    close(w10);
+    // /cons mounted as read-only stdin and writable stdout.
+    check(named(Call::Mkdir, "/io", 0), 95);
+    mount(0, "/cons", "/io/stdin", 0);
+    mount(0, "/cons", "/io/stdout", 1);
+    if six(
+        Call::Mount,
+        [
+            0,
+            "/cons".as_ptr() as usize,
+            5,
+            "/io/cow".as_ptr() as usize,
+            7,
+            2,
+        ],
+    ) != abi::EACCES
+    {
+        exit(96);
+    }
+    let stdin = open("/io/stdin", false);
+    if write(stdin, b"no") != abi::EACCES {
+        exit(97);
+    }
+    close(stdin);
+    let stdout = open("/io/stdout", false);
+    let msg = b"[ok] Console: /cons stdin/stdout mounts verified\n";
+    if write(stdout, msg) != msg.len() as isize {
+        exit(98);
+    }
+    close(stdout);
+    edit(Call::Unmount, 0, "/io/stdin");
+    edit(Call::Unmount, 0, "/io/stdout");
+    check(named(Call::Remove, "/io", 0), 99);
     exit(0)
 }
 
