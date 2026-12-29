@@ -28,8 +28,9 @@ user scheduling and services are still design work.
   RAM overlays and revocation. After checking that all temporary allocations
   have been freed, the kernel creates the bootstrap namespace with `/ns` mounted.
 - A [Rust test program](tests/ring3.rs) runs in separate user address spaces
-  with different namespaces. It checks initialized data, zeroed BSS and
-  system call results. Separate runs verify that privilege and page faults
+  with both separate and shared namespaces. It checks live mount changes,
+  initialized data, zeroed BSS and system call results.
+  Separate runs verify that privilege and page faults
   stop the user image and that a spinning image reaches its timer limit.
   The kernel checks for leaked frames and heap allocations afterward.
 
@@ -93,16 +94,23 @@ namespace. Opening `/ns/clone` copies the current mount table. Both return
 a control handle. Read it for a local ID, then write one command at a time.
 
 ```rust
-let mut child = owner.open("/ns/new")?;
-child.write(b"mount /data /work 2")?;
-child.write(b"restrict /work 0")?;
-child.write(b"unmount /work")?;
+let mut ctl = owner.open("/ns/new")?;
+let a = ctl.bind_namespace()?;
+let b = ctl.bind_namespace()?;
+ctl.write(b"mount /data /work 2")?;
+assert!(a.stat("/work").is_ok());
+assert!(b.stat("/work").is_ok());
+ctl.write(b"unmount /work")?;
 ```
 
-This kernel-side example assumes `/data` exists. Each `/ns/<id>` directory
-provides `ctl`, `mounts` and `status`. Closing the last control handle removes
-the ID. A clone receives its own child list. A new empty namespace has no
-control interface unless the creator explicitly mounts one.
+This kernel-side example assumes `/data` exists. Both bindings see the mount
+appear and disappear. Use `/ns/self/ctl` to share the caller's live table or
+`/ns/clone` to prepare a separate table. Each binding has its own child IDs.
+
+Each `/ns/<id>` directory provides `ctl`, `mounts` and `status`. Closing the last
+control handle removes the ID. Bound images retain the table until they drop
+their references. A new empty namespace has no control interface unless the
+creator explicitly mounts one.
 
 ## Ring 3 and the draft ABI
 
@@ -154,7 +162,7 @@ Tests use QEMU software emulation and Python 3.11 or later. Each run has
 a 30-second boot deadline. Adjust the OVMF path for your distribution.
 Run `make test-vfs` for the host-only filesystem tests. They cover all nine
 mount mode combinations, nested mounts, whiteouts, stale handles, revocation
-and the per-namespace `/ns` interface.
+and shared mount tables with caller-local `/ns` controls.
 Run `make test-elf` to check malformed images, segment bounds, entry points
 and page permissions. `make test` runs both suites and the text renderer tests. QEMU checks normal and
 panic boots with and without VGA, plus a serial input round trip. The panic

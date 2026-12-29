@@ -24,6 +24,7 @@ impl From<vfs::Error> for LoadError {
 }
 
 struct Program {
+    ns: Namespace,
     memory: UserSpace,
     frame: Frame,
 }
@@ -37,7 +38,13 @@ enum Stop {
 }
 
 impl Program {
-    fn load(source: &Namespace, path: &str, arg: u64) -> Result<Self, LoadError> {
+    fn load(
+        source: &Namespace,
+        path: &str,
+        ctl: &vfs::Handle<'_>,
+        arg: u64,
+    ) -> Result<Self, LoadError> {
+        let ns = ctl.bind_namespace()?;
         let stat = source.stat(path)?;
         if stat.kind != Kind::File || !(64..=elf::MAX_FILE).contains(&stat.size) {
             return Err(LoadError::InvalidFile);
@@ -69,10 +76,10 @@ impl Program {
             .ok_or(LoadError::NoMemory)?;
         // SysV function entry alignment. A return lands at unmapped page zero.
         let frame = Frame::user(image.entry, elf::STACK_TOP - 8, arg);
-        Ok(Self { memory, frame })
+        Ok(Self { ns, memory, frame })
     }
 
-    fn run(&mut self, ns: &Namespace) -> Stop {
+    fn run(&mut self) -> Stop {
         let mut ticks = 0;
         // The BSP has one entry stack. IRQ0 may interrupt CPL3, but kernel
         // scheduling must not run with a user page table installed.
@@ -88,7 +95,7 @@ impl Program {
             // fixed user selectors. Every trap restores the kernel CR3 first.
             unsafe { hal::user_enter(self.memory.root(), frame) };
             match frame.vector {
-                256 => match syscall::dispatch(frame, &mut self.memory, ns) {
+                256 => match syscall::dispatch(frame, &mut self.memory, &self.ns) {
                     Action::Return(result) => frame.rax = result as u64,
                     Action::Exit(code) => return Stop::Exit(code),
                 },
@@ -124,20 +131,24 @@ pub fn init(ns: &Namespace) {
 }
 
 fn exercise(ns: &Namespace) {
-    let source = Namespace::new();
+    let source = Namespace::bootstrap();
+    let current = ns.open("/ns/self/ctl").unwrap();
     source.create("/probe", Kind::File).unwrap();
     source.open("/probe").unwrap().write(PROBE).unwrap();
     // A bad image must fail before any private mappings are published.
     source.create("/invalid", Kind::File).unwrap();
     source.open("/invalid").unwrap().write(&[0; 64]).unwrap();
     assert!(matches!(
-        Program::load(&source, "/invalid", 0),
+        Program::load(&source, "/invalid", &current, 0),
         Err(LoadError::Elf(elf::Error::Format))
     ));
-    let load = |case| Program::load(&source, "/probe", case).expect("ELF load");
+    let load = |ctl: &vfs::Handle<'_>, case| {
+        Program::load(&source, "/probe", ctl, case).expect("ELF load")
+    };
     {
-        let mut a = load(0);
-        let mut b = load(7);
+        let empty = source.open("/ns/new").unwrap();
+        let mut a = load(&current, 0);
+        let mut b = load(&empty, 7);
         assert_ne!(a.memory.root(), b.memory.root());
         let addr = elf::STACK_TOP - 4098;
         a.memory.copy_out(addr, b"abcd").unwrap();
@@ -153,10 +164,24 @@ fn exercise(ns: &Namespace) {
         assert_eq!(bytes, [0; 4]);
         console::ok();
         println!("ELF64: separate address spaces and private stacks verified");
-        assert_eq!(a.run(ns), Stop::Exit(0));
-        assert_eq!(b.run(&Namespace::new()), Stop::Exit(0));
+        assert_eq!(a.run(), Stop::Exit(0));
+        assert_eq!(b.run(), Stop::Exit(0));
         console::ok();
         println!("Ring 3: SYSCALL stat, exit, EFAULT and ENOSYS verified");
+    }
+    {
+        // Each image must see a change made after it was loaded.
+        // Case 0 requires /ns and case 7 requires ENOENT for the same path.
+        let mut shared = source.open("/ns/new").unwrap();
+        let mut a = load(&shared, 0);
+        shared.write(b"mount /ns /ns 1").unwrap();
+        let mut b = load(&shared, 7);
+        assert_eq!(a.run(), Stop::Exit(0));
+        shared.write(b"unmount /ns").unwrap();
+        drop(shared);
+        assert_eq!(b.run(), Stop::Exit(0));
+        console::ok();
+        println!("Ring 3: shared namespace mount and unmount verified");
     }
     for (case, expected) in [
         (8, Stop::Exit(37)),
@@ -167,6 +192,6 @@ fn exercise(ns: &Namespace) {
         (5, Stop::Timeout),
         (6, Stop::Fault(14, 4)), // unmapped guard
     ] {
-        assert_eq!(load(case).run(ns), expected, "user case {case}");
+        assert_eq!(load(&current, case).run(), expected, "user case {case}");
     }
 }

@@ -227,10 +227,15 @@ impl File {
         Ok(n)
     }
 
-    pub fn write(&self, owner: &Namespace, mode: Mode, buf: &[u8]) -> Result<usize> {
+    pub(super) fn target<'a>(&'a self, owner: &'a Namespace, mode: Mode) -> Result<&'a Namespace> {
         if self.entry != Entry::Ctl || mode != Mode::Write {
             return Err(Error::Access);
         }
+        Ok(self.lease.as_ref().map_or(owner, |child| &child.ns))
+    }
+
+    pub fn write(&self, owner: &Namespace, mode: Mode, buf: &[u8]) -> Result<usize> {
+        let target = self.target(owner, mode)?;
         if buf.len() > 2 * MAX_PATH + 16 {
             return Err(Error::Limit);
         }
@@ -242,7 +247,6 @@ impl File {
         // Tabs allow paths with spaces. One complete command per write.
         let sep = if line.contains('\t') { '\t' } else { ' ' };
         let mut fields = line.split(sep);
-        let target = self.lease.as_ref().map_or(owner, |child| &child.ns);
         match (
             fields.next(),
             fields.next(),

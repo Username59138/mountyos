@@ -36,19 +36,22 @@ A **namespace (NS)** contains a mount table and local path masks. When the contr
 
 | Operation | Result |
 | --- | --- |
+| `open("/ns/self/ctl")` | A handle to the caller's live mount table |
 | `open("/ns/new")` | An empty namespace with no inherited mounts |
 | `open("/ns/clone")` | An independent copy of the current mount table referencing the same sources |
 | `write(ctl, "mount src dst w")` | Makes a source from the current namespace available at `dst` in the target namespace |
 | `write(ctl, "unmount dst")` | Removes a local mount or masks the path |
-| `spawn(file, ns, args)` | Starts a process with a copy of the prepared namespace |
+| `spawn(file, ns, args)` | Attaches the new process to the prepared namespace by reference (planned) |
 
-Copying a mount table preserves the origin of each grant. Changing a local mount point in one copy leaves the other tables intact. Restricting a shared source affects every reference that depends on it.
+Bindings to the same namespace share the mount table, path masks and RAM layers. Mounts, unmounts and restrictions take effect for every binding on its next lookup. Anyone with a writable `/ns/self/ctl` in that namespace can change the shared table.
+
+Opening `/ns/clone` explicitly copies the table and preserves the origin of each grant. Changing a local mount point in one copy leaves the other tables intact. Restricting a shared source affects every reference that depends on it.
 
 For each derived reference, the VFS must track the source mount, the relative path within it, the destination and the requested `w` mode. The reference also keeps any associated RAM layer alive. The in-memory representation is an implementation detail.
 
 ### The `/ns` control interface
 
-The kernel mounts `/ns` in the bootstrap namespace. Each namespace has a local table of accessible children. When a namespace receives the control interface through a mount or a clone, `self` and the child table refer to the recipient. An empty namespace starts without this interface. The creator can grant it separately with `mount /ns /ns 1`.
+The kernel mounts `/ns` in the bootstrap namespace. Each caller has a private directory of child controls, even when several callers share a mount table. The `self` entry resolves to the caller's live namespace. An empty namespace starts without this interface. The creator can grant it separately with `mount /ns /ns 1`.
 
 | Path | Behavior |
 | --- | --- |
@@ -58,7 +61,7 @@ The kernel mounts `/ns` in the bootstrap namespace. Each namespace has a local t
 | `/ns/<id>/mounts` | Lists mount paths in the target namespace and their effective `w` modes, one entry per line |
 | `/ns/<id>/status` | Reports the local ID and number of accessible mounts |
 
-The `self` directory also contains `mounts` and `status`. IDs are local to the owner's table and are never reused. Each open `ctl` handle keeps the child namespace alive. Closing the last one removes its entry even if `status` remains open. Management access provides no way to browse the child's data through `/ns/<id>/root`. That interface does not exist.
+The `self` directory also contains `mounts` and `status`. IDs are local to the owner's table and are never reused. Closing the last child `ctl` removes its ID even if `status` remains open. Images already bound to the table keep it alive independently. Management access provides no way to browse the child's data through `/ns/<id>/root`. That interface does not exist.
 
 Each `write` accepts one UTF-8 command with an optional trailing newline. Separate fields with a single space. If paths contain spaces, use tabs between all fields.
 
@@ -66,7 +69,7 @@ Each `write` accepts one UTF-8 command with an optional trailing newline. Separa
 - `restrict /work 0` makes the mount and its nested mounts read-only.
 - `unmount /work` removes the mount or masks the path.
 
-The control interface can be delegated as a whole in mode 0 or 1. Mode 0 blocks creation, cloning and writes to `ctl`. The kernel rejects mode 2 even when the interface is part of a larger subtree. Copying bytes cannot isolate the side effects of control commands. Unmounting the interface revokes access through previously opened handles.
+The control interface can be delegated as a whole in mode 0 or 1. Mode 0 blocks creation, cloning, binding and writes to `ctl`. The kernel rejects mode 2 even when the interface is part of a larger subtree. Copying bytes cannot isolate the side effects of control commands. Unmounting the interface revokes access through previously opened handles.
 
 ### Implementation limits in 0.0.1
 
@@ -141,7 +144,7 @@ The draft ABI has 11 system calls. Namespace management uses file operations on 
 | 4 | `close(fd)` | Release a file, namespace or service handle |
 | 5 | `stat(path) → Stat` | Return the node type, size and effective `w` mode |
 | 6 | `remove(path)` | Remove a node from the writable layer |
-| 7 | `spawn(file_path, ns, args) → pid` | Load a regular file and start a process in a copy of the namespace identified by the `ctl` handle |
+| 7 | `spawn(file_path, ns, args) → pid` | Load a regular file and attach the process to the live namespace identified by a writable `ctl` handle |
 | 8 | `exit(code)` | Terminate the process and release its resources |
 | 9 | `mmap(fd, len, flags) → ptr` | Allocate anonymous memory or map a file or service buffer |
 | 10 | `munmap(ptr, len)` | Remove a memory mapping |
@@ -161,7 +164,7 @@ The `stat` result is 16 bytes. It contains a little-endian 64-bit size, a one-by
 
 ### User images in 0.0.1
 
-The [runner](../kernel/src/user.rs) reads the executable through the source namespace and takes a separate namespace for system calls. The [loader](../kernel/src/elf.rs) accepts static, little-endian x86-64 ELF64 executables with up to 64 program headers, 256 KiB of file data and 4,096 loadable pages. It rejects dynamic linking, interpreters, TLS, executable stacks, writable executable segments and segments sharing a page. The entry must point into file-backed executable bytes.
+The [runner](../kernel/src/user.rs) reads the executable through the source namespace. At load time, `Handle::bind_namespace` checks that the target is a live writable `ctl` and gives the image a reference to its mount table for all system calls. The [loader](../kernel/src/elf.rs) accepts static, little-endian x86-64 ELF64 executables with up to 64 program headers, 256 KiB of file data and 4,096 loadable pages. It rejects dynamic linking, interpreters, TLS, executable stacks, writable executable segments and segments sharing a page. The entry must point into file-backed executable bytes.
 
 Each image owns its lower-half page tables. Upper-half kernel mappings remain supervisor-only. The loader zeroes uninitialized data and places a 64 KiB non-executable stack above an unmapped guard page. The test entry follows the System V function-entry stack alignment and receives a test selector in `RDI`.
 
@@ -173,7 +176,7 @@ The kernel resolves `file_path` in the caller's namespace. It can load the image
 
 The design exposes virtual `ctl` and `status` nodes under `/sys/proc/{pid}/`. They let callers request termination, change priority and wait for a process to exit.
 
-**Proposal** · Have `spawn` return `(pid, child_ns)`. The second value lets the parent modify its immediate child's live namespace. Closing the handle releases that authority. Revocation at a shared source works independently of this handle. The exact return type remains open.
+The planned `spawn` returns a PID. A launcher can keep the original `ctl` to manage the live namespace or reuse it for another launch. To give each child a separate table, open `/ns/new` or `/ns/clone` for each launch. Revocation at a shared source works independently of the control handle.
 
 ### Services
 
@@ -204,6 +207,7 @@ Code at the C and assembly boundary must validate memory and calling conventions
 
 - Requesting `W_WRITE` from `W_READ` returns `EACCES`. Writes to a fresh `W_RAM` layer leave the original intact.
 - Deleting and recreating a file over a whiteout leaves the hidden original unchanged.
+- Two images bound to one table observe a mount and its removal after loading. Neither inherits the other caller's child controls.
 - A mask in one clone leaves the file visible in a sibling clone. Revoking the shared source closes both dependent paths.
 - A renamed mount in a new namespace follows the same restrictions as the original.
 - A shared RAM layer survives the parent's exit while the child holds a reference. Releasing the last reference returns the memory to the kernel.

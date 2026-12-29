@@ -89,6 +89,7 @@ def main():
             "[ok] VFS test allocations released",
             "[ok] ELF64: separate address spaces and private stacks verified",
             "[ok] Ring 3: SYSCALL stat, exit, EFAULT and ENOSYS verified",
+            "[ok] Ring 3: shared namespace mount and unmount verified",
             "[ok] User faults: privilege, supervisor, RX, NX, guard and timeout verified",
         ])
     if args.panic:

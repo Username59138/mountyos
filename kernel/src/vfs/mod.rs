@@ -81,17 +81,25 @@ fn parent(path: &str) -> Result<&str> {
     path.rsplit_once('/').map(|(dir, _)| dir).ok_or(Error::Busy)
 }
 
+type MountTable = BTreeMap<String, Rc<Mount>>;
+
+/// One caller's view of a live mount table. Child controls are caller-local.
 pub struct Namespace {
     controls: Rc<nsfs::Directory>,
-    mounts: RefCell<BTreeMap<String, Rc<Mount>>>,
+    mounts: Rc<RefCell<MountTable>>,
 }
 
 impl Namespace {
     /// A private empty RAM root, with no inherited mounts or files.
     pub fn new() -> Self {
+        let table = MountTable::from([(String::new(), Mount::root(false))]);
+        Self::from_table(table)
+    }
+
+    fn from_table(table: MountTable) -> Self {
         Self {
             controls: Rc::default(),
-            mounts: RefCell::new(BTreeMap::from([(String::new(), Mount::root(false))])),
+            mounts: Rc::new(RefCell::new(table)),
         }
     }
 
@@ -116,10 +124,7 @@ impl Namespace {
                 Err(e) => return Err(e),
             }
         }
-        Ok(Self {
-            controls: Rc::default(),
-            mounts: RefCell::new(table),
-        })
+        Ok(Self::from_table(table))
     }
 
     fn route<'a>(&self, path: &'a str) -> (Rc<Mount>, &'a str) {
@@ -164,7 +169,7 @@ impl Namespace {
             if root.kind() != Kind::Dir {
                 return Err(Error::NotDir);
             }
-            if core::ptr::eq(self, target) || !target.list("")?.is_empty() {
+            if Rc::ptr_eq(&self.mounts, &target.mounts) || !target.list("")?.is_empty() {
                 return Err(Error::Busy);
             }
         } else {
@@ -369,6 +374,20 @@ impl Handle<'_> {
             return Err(Error::Access);
         }
         Ok(found)
+    }
+
+    /// Bind an image to the live table without inheriting the caller's controls.
+    pub fn bind_namespace(&self) -> Result<Namespace> {
+        let mode = self.check()?.mode;
+        let target = self
+            .virtual_file
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .target(self.ns, mode)?;
+        Ok(Namespace {
+            controls: Rc::default(),
+            mounts: Rc::clone(&target.mounts),
+        })
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
