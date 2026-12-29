@@ -1056,10 +1056,7 @@ impl<H: Host> Shell<H> {
         let mut globals = BTreeMap::new();
         globals.insert(
             String::from("path"),
-            Value::List(vec![
-                Value::Str(String::from("/bin")),
-                Value::Str(String::from("/apps")),
-            ]),
+            Value::List(vec![Value::Str(String::from("/apps"))]),
         );
         Self {
             host,
@@ -1418,14 +1415,23 @@ impl<H: Host> Shell<H> {
         };
         for item in dirs {
             let Value::Str(dir) = item else { continue };
-            let candidate = if dir == "/" {
-                format!("/{name}")
-            } else {
-                format!("{}/{name}", dir.trim_end_matches('/'))
-            };
-            if let Ok(st) = self.host.stat(&candidate) {
-                if !st.is_dir {
-                    return Some(candidate);
+            let base = dir.trim_end_matches('/');
+            for candidate in [
+                if base.is_empty() {
+                    format!("/{name}")
+                } else {
+                    format!("{base}/{name}")
+                },
+                if base.is_empty() {
+                    format!("/{name}/base/main")
+                } else {
+                    format!("{base}/{name}/base/main")
+                },
+            ] {
+                if let Ok(st) = self.host.stat(&candidate) {
+                    if !st.is_dir {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -1795,7 +1801,7 @@ impl<H: Host> Shell<H> {
                 );
                 let _ = writeln!(
                     msg,
-                    "  calls:  echo(\"hi\"), /bin/echo(\"hi\", output=\"exit-code\")"
+                    "  calls:  echo(\"hi\"), /apps/echo(\"hi\", output=\"exit-code\")"
                 );
                 let _ = writeln!(
                     msg,

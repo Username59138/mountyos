@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Persistent PID 1 supervisor: prepares the initial directories, binds
-//! `/io/stdin` and `/io/stdout`, adopts orphaned processes, and supervises `/bin/sh`.
+//! `/io/stdin` and `/io/stdout`, adopts orphaned processes, and supervises `/apps/sh`.
 #![no_std]
 #![no_main]
 
@@ -11,7 +11,7 @@ use libmounty::{
     sys, MountMode,
 };
 
-const SHELL_PATH: &str = "/bin/sh";
+const SHELL_PATH: &str = "/apps/sh";
 
 struct StackBuf<const N: usize> {
     bytes: [u8; N],

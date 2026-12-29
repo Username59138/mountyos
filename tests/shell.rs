@@ -20,10 +20,10 @@ impl MockHost {
     fn new() -> Self {
         let mut h = Self::default();
         h.dirs.insert(String::from("/"));
-        h.dirs.insert(String::from("/bin"));
         h.dirs.insert(String::from("/apps"));
+        h.dirs.insert(String::from("/tmp"));
         h.files
-            .insert(String::from("/bin/tool"), String::from("ELF"));
+            .insert(String::from("/apps/tool"), String::from("ELF"));
         h.files
             .insert(String::from("/apps/greet"), String::from("ELF"));
         h
@@ -223,7 +223,7 @@ fn path_calls_versus_division_and_output_modes() {
             /apps/greet("Hi")
             s = /apps/greet("A", "B")
             rc = tool("--fail", output="exit-code")
-            both = /bin/tool("--fail", output="both", ns=1, stdout="/tmp/out")
+            both = /apps/tool("--fail", output="both", ns=1, stdout="/tmp/out")
             [q, s, rc, both]
             "#,
             false,
@@ -243,7 +243,7 @@ fn path_calls_versus_division_and_output_modes() {
     assert_eq!(sh.host.execs[0].0, "/apps/greet");
     assert_eq!(sh.host.execs[0].2.output, OutputMode::Stream);
     assert_eq!(sh.host.execs[1].2.output, OutputMode::Text);
-    assert_eq!(sh.host.execs[2].0, "/bin/tool");
+    assert_eq!(sh.host.execs[2].0, "/apps/tool");
     assert_eq!(sh.host.execs[2].2.output, OutputMode::ExitCode);
     assert_eq!(sh.host.execs[3].2.ns, Some(1));
     assert_eq!(sh.host.execs[3].2.stdout.as_deref(), Some("/tmp/out"));
@@ -259,7 +259,7 @@ fn repl_autoprints_expressions_and_detects_multiline() {
     sh.eval_line("2 + 2", true).unwrap();
     sh.eval_line("ls(\"/\")", true).unwrap();
     sh.eval_line("x = 10", true).unwrap();
-    sh.eval_line("cd(\"/bin\")", false).unwrap();
-    assert_eq!(sh.cwd(), "/bin");
-    assert_eq!(sh.host.out, "4\n[\"apps\", \"bin\"]\n");
+    sh.eval_line("cd(\"/apps\")", false).unwrap();
+    assert_eq!(sh.cwd(), "/apps");
+    assert_eq!(sh.host.out, "4\n[\"apps\", \"tmp\"]\n");
 }

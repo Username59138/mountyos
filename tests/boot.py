@@ -66,8 +66,8 @@ def main():
                             b'while s < 10 { s = s + 1 }\n',
                             b'loop { s = s + 1; if s == 12 { break } }\n',
                             b'echo(f"sum={s}")\n',
-                            b'out = /bin/echo("from_elf")\n',
-                            b'rc = /bin/echo("--exit", "7", output="exit-code")\n',
+                            b'out = /apps/echo("from_elf")\n',
+                            b'rc = /apps/echo("--exit", "7", output="exit-code")\n',
                             b'echo(f"elf={out} rc={rc}")\n',
                             b'exit(0)\n',
                         ]
@@ -79,7 +79,7 @@ def main():
                     if (
                         args.shell
                         and sent == "first"
-                        and "[init] /bin/sh (pid 2) stopped: exit 0" in data
+                        and "[init] /apps/sh (pid 2) stopped: exit 0" in data
                         and data.count("MountyOS sh") >= 2
                     ):
                         vm.stdin.write(b'echo("SHELL_TEST_DONE")\n')
@@ -149,7 +149,7 @@ def main():
             "Hello, world!",
             "sum=12",
             "elf=from_elf rc=7",
-            "[init] /bin/sh (pid 2) stopped: exit 0",
+            "[init] /apps/sh (pid 2) stopped: exit 0",
             "SHELL_TEST_DONE",
         ])
     if forbidden in data or not all(message in data for message in markers):

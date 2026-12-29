@@ -68,10 +68,10 @@ build/echo: userspace/utils/echo.rs build/user/libmounty.rlib abi/user.ld rust-t
 
 build/initramfs.tar: build/init build/sh build/echo
 	rm -rf build/initramfs
-	mkdir -p build/initramfs/bin
+	mkdir -p build/initramfs/apps
 	cp build/init build/initramfs/init
-	cp build/sh build/initramfs/bin/sh
-	cp build/echo build/initramfs/bin/echo
+	cp build/sh build/initramfs/apps/sh
+	cp build/echo build/initramfs/apps/echo
 	$(TAR) --format=ustar -cf build/initramfs.tar -C build/initramfs .
 
 image: kernel build/initramfs.tar

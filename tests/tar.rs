@@ -41,20 +41,20 @@ fn finish(archive: &mut Vec<u8>) {
 fn parses_files_directories_prefixes_and_dot_root() {
     let mut archive = Vec::new();
     push_entry(&mut archive, "", "./", b'5', &[]);
-    push_entry(&mut archive, "", "./bin/", b'5', &[]);
+    push_entry(&mut archive, "", "./apps/", b'5', &[]);
     push_entry(&mut archive, "", "./init", b'0', b"ELF_INIT");
-    push_entry(&mut archive, "bin", "sh", 0, &[0xab; 513]);
+    push_entry(&mut archive, "apps", "sh", 0, &[0xab; 513]);
     finish(&mut archive);
 
     let entries = parse(&archive).unwrap();
     assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].path, "/bin");
+    assert_eq!(entries[0].path, "/apps");
     assert_eq!(entries[0].kind, Dir);
     assert!(entries[0].data.is_empty());
     assert_eq!(entries[1].path, "/init");
     assert_eq!(entries[1].kind, File);
     assert_eq!(entries[1].data, b"ELF_INIT");
-    assert_eq!(entries[2].path, "/bin/sh");
+    assert_eq!(entries[2].path, "/apps/sh");
     assert_eq!(entries[2].kind, File);
     assert_eq!(entries[2].data.len(), 513);
     assert!(entries[2].data.iter().all(|&b| b == 0xab));
