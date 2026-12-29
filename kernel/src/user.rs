@@ -225,8 +225,13 @@ impl Tasks {
                         return Step::Ran;
                     }
                 }
+                33 => {
+                    console::poll_keyboard();
+                    // SAFETY: the CPU entered through IRQ1, with interrupts masked.
+                    unsafe { hal::timer_eoi() };
+                }
                 36 => {
-                    console::poll_input();
+                    console::poll_serial();
                     // SAFETY: the CPU entered through IRQ4, with interrupts masked.
                     unsafe { hal::timer_eoi() };
                 }

@@ -12,6 +12,7 @@ extern "C" {
     fn screen_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32);
     fn screen_scroll(top: u32, end: u32, rows: u32, bg: u32);
     fn serial_read() -> i32;
+    fn kbd_read() -> i32;
     fn halt_forever() -> !;
 }
 
@@ -76,6 +77,11 @@ pub fn scroll(top: u32, end: u32, rows: u32, bg: u32) {
 pub fn read_byte() -> Option<u8> {
     // SAFETY: reads COM1 status and RX register when data is available.
     u8::try_from(unsafe { serial_read() }).ok()
+}
+
+pub fn read_scancode() -> Option<u8> {
+    // SAFETY: reads i8042 status and data port when a keyboard byte is ready.
+    u8::try_from(unsafe { kbd_read() }).ok()
 }
 
 extern "C" {

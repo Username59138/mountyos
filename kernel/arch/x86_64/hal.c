@@ -30,7 +30,7 @@ const uint8_t *boot_module(size_t *size) {
     return file->address;
 }
 
-enum { COM1 = 0x3f8 };
+enum { COM1 = 0x3f8, KBD_DATA = 0x60, KBD_STATUS = 0x64 };
 
 static inline void outb(uint16_t port, uint8_t value) {
     __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
@@ -119,6 +119,16 @@ int serial_read(void) {
     return -1;
 }
 
+int kbd_read(void) {
+    uint8_t status = inb(KBD_STATUS);
+    if (status == 0xff || !(status & 1)) return -1;
+    if (status & 0x20) {
+        (void)inb(KBD_DATA);
+        return -1;
+    }
+    return inb(KBD_DATA);
+}
+
 REQUEST(".limine_requests") static volatile struct limine_memmap_request memory_map = {
     .id = LIMINE_MEMMAP_REQUEST
 };
@@ -164,7 +174,12 @@ void timer_init(void) {
         while (inb(COM1 + 5) & 1) (void)inb(COM1);
         outb(COM1 + 1, 0x01);
     }
-    // Unmask IRQ0 (PIT) and IRQ4 (COM1).
-    outb(0x21, 0xee);
+    // Drain stale PS/2 keyboard output before unmasking IRQ1.
+    if (inb(KBD_STATUS) != 0xff) {
+        for (unsigned i = 0; i < 32 && (inb(KBD_STATUS) & 1); ++i)
+            (void)inb(KBD_DATA);
+    }
+    // Unmask IRQ0 (PIT), IRQ1 (PS/2 keyboard), and IRQ4 (COM1).
+    outb(0x21, 0xec);
 }
 void timer_eoi(void) { outb(0x20, 0x20); }

@@ -78,24 +78,123 @@ struct Input {
     buf: [u8; 256],
     head: usize,
     tail: usize,
+    lshift: bool,
+    rshift: bool,
+    ctrl: bool,
+    caps: bool,
+    e0: bool,
+}
+
+impl Input {
+    fn push(&mut self, byte: u8) {
+        let next = (self.tail + 1) % self.buf.len();
+        if next != self.head {
+            self.buf[self.tail] = byte;
+            self.tail = next;
+        }
+    }
+
+    fn decode_scancode(&mut self, sc: u8) -> Option<u8> {
+        if sc == 0xe0 {
+            self.e0 = true;
+            return None;
+        }
+        let extended = self.e0;
+        self.e0 = false;
+        let released = sc & 0x80 != 0;
+        let code = sc & 0x7f;
+        match code {
+            0x2a if !extended => {
+                self.lshift = !released;
+                return None;
+            }
+            0x36 if !extended => {
+                self.rshift = !released;
+                return None;
+            }
+            0x1d => {
+                self.ctrl = !released;
+                return None;
+            }
+            0x3a if !extended && !released => {
+                self.caps = !self.caps;
+                return None;
+            }
+            _ => (),
+        }
+        if released {
+            return None;
+        }
+        if extended {
+            return match code {
+                0x1c => Some(b'\n'),
+                0x35 => Some(b'/'),
+                _ => None,
+            };
+        }
+        const NORMAL: &[u8; 58] =
+            b"\0\01234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";
+        const SHIFTED: &[u8; 58] =
+            b"\0\0!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0\0\0 ";
+        let idx = code as usize;
+        if idx >= NORMAL.len() {
+            return None;
+        }
+        let shift = self.lshift || self.rshift;
+        let base = NORMAL[idx];
+        if base == 0 {
+            return None;
+        }
+        let ch = if base.is_ascii_lowercase() {
+            if shift ^ self.caps {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            }
+        } else if shift {
+            SHIFTED[idx]
+        } else {
+            base
+        };
+        if self.ctrl && base.is_ascii_lowercase() {
+            return Some(base - b'a' + 1);
+        }
+        Some(ch)
+    }
 }
 
 static INPUT: IrqCell<Input> = IrqCell::new(Input {
     buf: [0; 256],
     head: 0,
     tail: 0,
+    lshift: false,
+    rshift: false,
+    ctrl: false,
+    caps: false,
+    e0: false,
 });
 
-pub fn poll_input() {
+pub fn poll_serial() {
     INPUT.with(|q| {
         while let Some(byte) = hal::read_byte() {
-            let next = (q.tail + 1) % q.buf.len();
-            if next != q.head {
-                q.buf[q.tail] = byte;
-                q.tail = next;
+            q.push(byte);
+        }
+    });
+}
+
+pub fn poll_keyboard() {
+    INPUT.with(|q| {
+        while let Some(sc) = hal::read_scancode() {
+            if let Some(byte) = q.decode_scancode(sc) {
+                q.push(byte);
             }
         }
     });
+}
+
+pub fn poll_input() {
+    poll_serial();
+    poll_keyboard();
 }
 
 pub fn has_input() -> bool {
