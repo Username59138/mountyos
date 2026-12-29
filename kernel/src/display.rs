@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Allocation-free framebuffer terminal for early boot and fatal errors.
+//! Allocation-free framebuffer terminal for early boot, shell and fatal errors.
 use crate::{font, hal};
 use core::fmt::{self, Write};
 use hal::rect;
@@ -9,7 +9,21 @@ const SNOW: u32 = 0xe7f0fe;
 const MINT: u32 = 0x58e6bf;
 const RED: u32 = 0xff7c83;
 
+#[derive(Clone, Copy)]
+enum Esc {
+    Plain,
+    Esc,
+    Csi {
+        params: [u16; 2],
+        count: usize,
+        cur: u16,
+        has_digit: bool,
+    },
+}
+
 pub struct Tty {
+    width: u32,
+    height: u32,
     scale: u32,
     top: u32,
     cols: u32,
@@ -17,6 +31,8 @@ pub struct Tty {
     col: u32,
     row: u32,
     color: u32,
+    show_cursor: bool,
+    esc: Esc,
 }
 
 impl Tty {
@@ -29,6 +45,8 @@ impl Tty {
         rect(0, 0, width, 30 * s, if panic { 0x351b2a } else { 0x102338 });
         rect(0, 30 * s, width, 1, color);
         let tty = Self {
+            width,
+            height,
             scale: s,
             top,
             cols: (width - 24 * s) / (6 * s),
@@ -36,6 +54,8 @@ impl Tty {
             col: 0,
             row: 0,
             color: SNOW,
+            show_cursor: false,
+            esc: Esc::Plain,
         };
         let title = if panic { "KERNEL PANIC" } else { "MountyOS" };
         for (i, ch) in title.chars().enumerate() {
@@ -47,6 +67,23 @@ impl Tty {
             }
         }
         tty
+    }
+
+    pub fn enable_cursor(&mut self) {
+        self.show_cursor = true;
+        self.draw_cursor(true);
+    }
+
+    fn draw_cursor(&self, on: bool) {
+        if !self.show_cursor || self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        let s = self.scale;
+        let col = self.col.min(self.cols - 1);
+        let x = (12 + 6 * col) * s;
+        let y = self.top + 11 * self.row * s;
+        // Sit below the 5x7 glyph rows (0..7) inside the 11-row cell.
+        rect(x, y + 8 * s, 5 * s, 2 * s, if on { MINT } else { INK });
     }
 
     fn glyph(&self, ch: char, x: u32, y: u32, color: u32) {
@@ -70,6 +107,20 @@ impl Tty {
         }
     }
 
+    fn clear_screen(&mut self) {
+        rect(0, self.top, self.width, self.height - self.top, INK);
+    }
+
+    fn clear_to_eol(&mut self) {
+        let s = self.scale;
+        if self.col >= self.cols {
+            return;
+        }
+        let x = (12 + 6 * self.col) * s;
+        let y = self.top + 11 * self.row * s;
+        rect(x, y, self.width - x, 11 * s, INK);
+    }
+
     fn put(&mut self, ch: char) {
         // Delay wrapping until another glyph arrives, so a full line plus
         // newline advances just once.
@@ -84,17 +135,39 @@ impl Tty {
         self.col += 1;
     }
 
-    pub fn status(&mut self, text: &str, failure: bool) {
-        self.color = if failure { RED } else { MINT };
-        let _ = self.write_str(text);
-        self.color = SNOW;
+    fn apply_csi(&mut self, params: [u16; 2], count: usize, cmd: char) {
+        let p0 = if count > 0 { params[0] as u32 } else { 0 };
+        let p1 = if count > 1 { params[1] as u32 } else { 0 };
+        let step = p0.max(1);
+        match cmd {
+            'J' => {
+                if p0 == 2 || p0 == 0 {
+                    self.clear_screen();
+                }
+            }
+            'K' => {
+                if p0 == 0 {
+                    self.clear_to_eol();
+                }
+            }
+            'H' | 'f' => {
+                let row = p0.saturating_sub(1);
+                let col = p1.saturating_sub(1);
+                self.row = row.min(self.rows.saturating_sub(1));
+                self.col = col.min(self.cols.saturating_sub(1));
+            }
+            'A' => self.row = self.row.saturating_sub(step),
+            'B' => self.row = (self.row + step).min(self.rows.saturating_sub(1)),
+            'C' => self.col = (self.col + step).min(self.cols.saturating_sub(1)),
+            'D' => self.col = self.col.saturating_sub(step),
+            _ => (),
+        }
     }
-}
 
-impl Write for Tty {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for ch in text.chars() {
-            match ch {
+    fn feed(&mut self, ch: char) {
+        match self.esc {
+            Esc::Plain => match ch {
+                '\x1b' => self.esc = Esc::Esc,
                 '\n' => self.newline(),
                 '\r' => self.col = 0,
                 '\t' => {
@@ -105,8 +178,76 @@ impl Write for Tty {
                 '\x08' if self.col > 0 => self.col -= 1,
                 c if c.is_control() => (),
                 c => self.put(c),
+            },
+            Esc::Esc => {
+                if ch == '[' {
+                    self.esc = Esc::Csi {
+                        params: [0; 2],
+                        count: 0,
+                        cur: 0,
+                        has_digit: false,
+                    };
+                } else {
+                    self.esc = Esc::Plain;
+                }
             }
+            Esc::Csi {
+                mut params,
+                mut count,
+                mut cur,
+                mut has_digit,
+            } => match ch {
+                '0'..='9' => {
+                    cur = cur
+                        .saturating_mul(10)
+                        .saturating_add((ch as u16) - b'0' as u16);
+                    has_digit = true;
+                    self.esc = Esc::Csi {
+                        params,
+                        count,
+                        cur,
+                        has_digit,
+                    };
+                }
+                ';' => {
+                    if count < params.len() {
+                        params[count] = cur;
+                        count += 1;
+                    }
+                    self.esc = Esc::Csi {
+                        params,
+                        count,
+                        cur: 0,
+                        has_digit: false,
+                    };
+                }
+                '\x40'..='\x7e' => {
+                    if (has_digit || count > 0) && count < params.len() {
+                        params[count] = cur;
+                        count += 1;
+                    }
+                    self.esc = Esc::Plain;
+                    self.apply_csi(params, count, ch);
+                }
+                _ => self.esc = Esc::Plain,
+            },
         }
+    }
+
+    pub fn status(&mut self, text: &str, failure: bool) {
+        self.color = if failure { RED } else { MINT };
+        let _ = self.write_str(text);
+        self.color = SNOW;
+    }
+}
+
+impl Write for Tty {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.draw_cursor(false);
+        for ch in text.chars() {
+            self.feed(ch);
+        }
+        self.draw_cursor(true);
         Ok(())
     }
 }

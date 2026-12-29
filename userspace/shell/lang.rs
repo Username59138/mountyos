@@ -1791,6 +1791,14 @@ impl<H: Host> Shell<H> {
                 self.host.prio(*pid as u64, *level as u8)?;
                 Value::None
             }
+            "clear" => {
+                check_no_kwargs(name, kwargs)?;
+                if !args.is_empty() {
+                    return Err(String::from("clear() takes no arguments"));
+                }
+                self.host.write_out("\x1b[2J\x1b[H");
+                Value::None
+            }
             "help" => {
                 check_no_kwargs(name, kwargs)?;
                 let mut msg = String::new();
@@ -1811,7 +1819,10 @@ impl<H: Host> Shell<H> {
                     msg,
                     "          ns_create, ns_clone, mount, unmount, restrict, close"
                 );
-                let _ = writeln!(msg, "  proc:   ps, kill, prio, len, str, int, range, exit");
+                let _ = writeln!(
+                    msg,
+                    "  proc:   ps, kill, prio, len, str, int, range, clear, exit"
+                );
                 self.host.write_out(&msg);
                 Value::None
             }

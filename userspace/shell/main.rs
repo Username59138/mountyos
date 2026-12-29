@@ -301,46 +301,238 @@ impl Host for OsHost {
     }
 }
 
-fn read_line(stdin: &Fd, stdout: &mut Fd, out: &mut String, prev_cr: &mut bool) -> bool {
-    out.clear();
+const MAX_HISTORY: usize = 32;
+
+fn read_byte(stdin: &Fd) -> Option<u8> {
     let mut byte = [0u8; 1];
+    match stdin.read(&mut byte) {
+        Ok(1) => Some(byte[0]),
+        _ => None,
+    }
+}
+
+fn move_left(stdout: &mut Fd, n: usize) {
+    if n == 1 {
+        let _ = stdout.write_all(b"\x1b[D");
+    } else if n > 1 {
+        let seq = format!("\x1b[{n}D");
+        let _ = stdout.write_all(seq.as_bytes());
+    }
+}
+
+fn move_right(stdout: &mut Fd, n: usize) {
+    if n == 1 {
+        let _ = stdout.write_all(b"\x1b[C");
+    } else if n > 1 {
+        let seq = format!("\x1b[{n}C");
+        let _ = stdout.write_all(seq.as_bytes());
+    }
+}
+
+fn replace_line(stdout: &mut Fd, buf: &mut Vec<u8>, cursor: &mut usize, text: &str) {
+    move_left(stdout, *cursor);
+    buf.clear();
+    buf.extend_from_slice(text.as_bytes());
+    let _ = stdout.write_all(buf);
+    let _ = stdout.write_all(b"\x1b[K");
+    *cursor = buf.len();
+}
+
+enum Key {
+    Char(u8),
+    Enter,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    CtrlC,
+    CtrlD,
+    CtrlL,
+    Ignore,
+}
+
+fn read_key(stdin: &Fd, prev_cr: &mut bool) -> Option<Key> {
     loop {
-        match stdin.read(&mut byte) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) => (),
-        }
-        let b = byte[0];
+        let b = read_byte(stdin)?;
         if b == b'\n' && *prev_cr {
             *prev_cr = false;
             continue;
         }
         *prev_cr = b == b'\r';
-        match b {
-            b'\r' | b'\n' => {
+        return Some(match b {
+            b'\r' | b'\n' => Key::Enter,
+            1 => Key::Home,
+            2 => Key::Left,
+            3 => Key::CtrlC,
+            4 => Key::CtrlD,
+            5 => Key::End,
+            6 => Key::Right,
+            8 | 127 => Key::Backspace,
+            12 => Key::CtrlL,
+            0x1b => match read_byte(stdin)? {
+                b'[' => {
+                    let mut seq = [0u8; 8];
+                    let mut len = 0usize;
+                    while len < seq.len() {
+                        let c = read_byte(stdin)?;
+                        seq[len] = c;
+                        len += 1;
+                        if (0x40..=0x7e).contains(&c) {
+                            break;
+                        }
+                    }
+                    match &seq[..len] {
+                        b"A" => Key::Up,
+                        b"B" => Key::Down,
+                        b"C" => Key::Right,
+                        b"D" => Key::Left,
+                        b"H" | b"1~" => Key::Home,
+                        b"F" | b"4~" => Key::End,
+                        b"3~" => Key::Delete,
+                        _ => Key::Ignore,
+                    }
+                }
+                b'O' => match read_byte(stdin)? {
+                    b'A' => Key::Up,
+                    b'B' => Key::Down,
+                    b'C' => Key::Right,
+                    b'D' => Key::Left,
+                    b'H' => Key::Home,
+                    b'F' => Key::End,
+                    _ => Key::Ignore,
+                },
+                _ => Key::Ignore,
+            },
+            b' '..=b'~' | b'\t' => Key::Char(b),
+            _ => Key::Ignore,
+        });
+    }
+}
+
+fn read_line(
+    stdin: &Fd,
+    stdout: &mut Fd,
+    prompt: &str,
+    history: &[String],
+    out: &mut String,
+    prev_cr: &mut bool,
+) -> bool {
+    out.clear();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut cursor = 0usize;
+    let mut hist_idx = history.len();
+    let mut saved = String::new();
+
+    loop {
+        let Some(key) = read_key(stdin, prev_cr) else {
+            return false;
+        };
+        match key {
+            Key::Enter => {
                 let _ = stdout.write_all(b"\n");
+                if let Ok(s) = core::str::from_utf8(&buf) {
+                    out.push_str(s);
+                }
                 return true;
             }
-            3 => {
-                out.clear();
+            Key::CtrlC => {
                 let _ = stdout.write_all(b"^C\n");
                 return true;
             }
-            4 => {
-                if out.is_empty() {
+            Key::CtrlD => {
+                if buf.is_empty() {
                     let _ = stdout.write_all(b"\n");
                     return false;
                 }
             }
-            8 | 127 => {
-                if out.pop().is_some() {
-                    let _ = stdout.write_all(b"\x08 \x08");
+            Key::CtrlL => {
+                let _ = stdout.write_all(b"\x1b[2J\x1b[H");
+                let _ = stdout.write_all(prompt.as_bytes());
+                let _ = stdout.write_all(&buf);
+                move_left(stdout, buf.len() - cursor);
+            }
+            Key::Left => {
+                if cursor > 0 {
+                    cursor -= 1;
+                    move_left(stdout, 1);
                 }
             }
-            b' '..=b'~' | b'\t' => {
-                out.push(b as char);
-                let _ = stdout.write_all(&[b]);
+            Key::Right => {
+                if cursor < buf.len() {
+                    cursor += 1;
+                    move_right(stdout, 1);
+                }
             }
-            _ => (),
+            Key::Home => {
+                if cursor > 0 {
+                    move_left(stdout, cursor);
+                    cursor = 0;
+                }
+            }
+            Key::End => {
+                if cursor < buf.len() {
+                    move_right(stdout, buf.len() - cursor);
+                    cursor = buf.len();
+                }
+            }
+            Key::Up => {
+                if hist_idx > 0 {
+                    if hist_idx == history.len() {
+                        saved.clear();
+                        if let Ok(s) = core::str::from_utf8(&buf) {
+                            saved.push_str(s);
+                        }
+                    }
+                    hist_idx -= 1;
+                    replace_line(stdout, &mut buf, &mut cursor, &history[hist_idx]);
+                }
+            }
+            Key::Down => {
+                if hist_idx < history.len() {
+                    hist_idx += 1;
+                    let next = if hist_idx == history.len() {
+                        saved.as_str()
+                    } else {
+                        history[hist_idx].as_str()
+                    };
+                    replace_line(stdout, &mut buf, &mut cursor, next);
+                }
+            }
+            Key::Backspace => {
+                if cursor > 0 {
+                    cursor -= 1;
+                    buf.remove(cursor);
+                    move_left(stdout, 1);
+                    let _ = stdout.write_all(&buf[cursor..]);
+                    let _ = stdout.write_all(b"\x1b[K");
+                    move_left(stdout, buf.len() - cursor);
+                }
+            }
+            Key::Delete => {
+                if cursor < buf.len() {
+                    buf.remove(cursor);
+                    let _ = stdout.write_all(&buf[cursor..]);
+                    let _ = stdout.write_all(b"\x1b[K");
+                    move_left(stdout, buf.len() - cursor);
+                }
+            }
+            Key::Char(b) => {
+                if cursor == buf.len() {
+                    buf.push(b);
+                    cursor += 1;
+                    let _ = stdout.write_all(&[b]);
+                } else {
+                    buf.insert(cursor, b);
+                    cursor += 1;
+                    let _ = stdout.write_all(&buf[cursor - 1..]);
+                    move_left(stdout, buf.len() - cursor);
+                }
+            }
+            Key::Ignore => (),
         }
     }
 }
@@ -356,18 +548,26 @@ pub extern "C" fn _start() -> ! {
     let _ = writeln!(stdout, "MountyOS sh (type help() for commands)");
 
     let mut shell = Shell::new(OsHost::new(stdout));
+    let mut history: Vec<String> = Vec::new();
     let mut pending = String::new();
     let mut line = String::new();
     let mut prev_cr = false;
 
     loop {
-        if pending.is_empty() {
-            let prompt = format!("{}> ", shell.cwd());
-            shell.host.write_out(&prompt);
+        let prompt = if pending.is_empty() {
+            format!("{}> ", shell.cwd())
         } else {
-            shell.host.write_out(".. ");
-        }
-        if !read_line(&stdin, &mut shell.host.stdout, &mut line, &mut prev_cr) {
+            String::from(".. ")
+        };
+        shell.host.write_out(&prompt);
+        if !read_line(
+            &stdin,
+            &mut shell.host.stdout,
+            &prompt,
+            &history,
+            &mut line,
+            &mut prev_cr,
+        ) {
             sys::exit(0);
         }
         if line.is_empty() && pending.is_empty() {
@@ -381,6 +581,12 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         let code = core::mem::take(&mut pending);
+        if history.last().map(String::as_str) != Some(code.as_str()) {
+            if history.len() >= MAX_HISTORY {
+                history.remove(0);
+            }
+            history.push(code.clone());
+        }
         if let Err(err) = shell.eval_line(&code, true) {
             let msg = format!("error: {err}\n");
             shell.host.write_out(&msg);

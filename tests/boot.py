@@ -69,6 +69,8 @@ def main():
                             b'out = /apps/echo("from_elf")\n',
                             b'rc = /apps/echo("--exit", "7", output="exit-code")\n',
                             b'echo(f"elf={out} rc={rc}")\n',
+                            b'clear()\n',
+                            b'echo("ac")\x1b[D\x1b[D\x1b[Db\n',
                             b'exit(0)\n',
                         ]
                         for line in lines:
@@ -149,6 +151,8 @@ def main():
             "Hello, world!",
             "sum=12",
             "elf=from_elf rc=7",
+            "\x1b[2J\x1b[H",
+            "abc",
             "[init] /apps/sh (pid 2) stopped: exit 0",
             "SHELL_TEST_DONE",
         ])

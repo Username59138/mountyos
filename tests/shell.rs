@@ -262,4 +262,7 @@ fn repl_autoprints_expressions_and_detects_multiline() {
     sh.eval_line("cd(\"/apps\")", false).unwrap();
     assert_eq!(sh.cwd(), "/apps");
     assert_eq!(sh.host.out, "4\n[\"apps\", \"tmp\"]\n");
+    sh.host.out.clear();
+    sh.eval_line("clear()", false).unwrap();
+    assert_eq!(sh.host.out, "\x1b[2J\x1b[H");
 }

@@ -75,3 +75,21 @@ fn status_is_visible_and_resets_the_color() {
         assert_eq!(status[y][18..24], plain[y][18..24]);
     }
 }
+
+#[test]
+fn ansi_clear_cursor_motion_and_erase_eol() {
+    assert_eq!(render("hello\nworld\x1b[2J\x1b[Hok"), render("ok"));
+    assert_eq!(render("abcd\x1b[2DX\x1b[K"), render("abX"));
+    assert_eq!(render("abcd\x1b[3D\x1b[1CX"), render("abXd"));
+
+    let mut with_cursor = Tty::new(128, 80, false);
+    with_cursor.enable_cursor();
+    write!(with_cursor, "AB\x1b[D").unwrap();
+    let cur = hal::screen();
+    let plain = render("AB");
+    // Glyph rows 0..7 are untouched by the underline cursor; rows 8..10 show MINT under 'B'.
+    for y in 40..47 {
+        assert_eq!(cur[y][18..23], plain[y][18..23]);
+    }
+    assert_ne!(cur[48][18..23], plain[48][18..23]);
+}

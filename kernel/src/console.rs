@@ -39,7 +39,11 @@ fn with_tty(f: impl FnOnce(&mut Option<Tty>)) {
 
 pub fn init() -> Option<(u32, u32)> {
     let (width, height) = hal::screen_size()?;
-    with_tty(|tty| *tty = Some(Tty::new(width, height, false)));
+    with_tty(|tty| {
+        let mut t = Tty::new(width, height, false);
+        t.enable_cursor();
+        *tty = Some(t);
+    });
     Some((width, height))
 }
 
@@ -94,10 +98,16 @@ impl Input {
         }
     }
 
-    fn decode_scancode(&mut self, sc: u8) -> Option<u8> {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.push(b);
+        }
+    }
+
+    fn handle_scancode(&mut self, sc: u8) {
         if sc == 0xe0 {
             self.e0 = true;
-            return None;
+            return;
         }
         let extended = self.e0;
         self.e0 = false;
@@ -106,31 +116,39 @@ impl Input {
         match code {
             0x2a if !extended => {
                 self.lshift = !released;
-                return None;
+                return;
             }
             0x36 if !extended => {
                 self.rshift = !released;
-                return None;
+                return;
             }
             0x1d => {
                 self.ctrl = !released;
-                return None;
+                return;
             }
             0x3a if !extended && !released => {
                 self.caps = !self.caps;
-                return None;
+                return;
             }
             _ => (),
         }
         if released {
-            return None;
+            return;
         }
         if extended {
-            return match code {
-                0x1c => Some(b'\n'),
-                0x35 => Some(b'/'),
-                _ => None,
-            };
+            match code {
+                0x1c => self.push(b'\n'),
+                0x35 => self.push(b'/'),
+                0x48 => self.push_bytes(b"\x1b[A"),
+                0x50 => self.push_bytes(b"\x1b[B"),
+                0x4d => self.push_bytes(b"\x1b[C"),
+                0x4b => self.push_bytes(b"\x1b[D"),
+                0x47 => self.push_bytes(b"\x1b[H"),
+                0x4f => self.push_bytes(b"\x1b[F"),
+                0x53 => self.push_bytes(b"\x1b[3~"),
+                _ => (),
+            }
+            return;
         }
         const NORMAL: &[u8; 58] =
             b"\0\01234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";
@@ -138,12 +156,12 @@ impl Input {
             b"\0\0!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0\0\0 ";
         let idx = code as usize;
         if idx >= NORMAL.len() {
-            return None;
+            return;
         }
         let shift = self.lshift || self.rshift;
         let base = NORMAL[idx];
         if base == 0 {
-            return None;
+            return;
         }
         let ch = if base.is_ascii_lowercase() {
             if shift ^ self.caps {
@@ -157,9 +175,10 @@ impl Input {
             base
         };
         if self.ctrl && base.is_ascii_lowercase() {
-            return Some(base - b'a' + 1);
+            self.push(base - b'a' + 1);
+            return;
         }
-        Some(ch)
+        self.push(ch);
     }
 }
 
@@ -185,9 +204,7 @@ pub fn poll_serial() {
 pub fn poll_keyboard() {
     INPUT.with(|q| {
         while let Some(sc) = hal::read_scancode() {
-            if let Some(byte) = q.decode_scancode(sc) {
-                q.push(byte);
-            }
+            q.handle_scancode(sc);
         }
     });
 }
