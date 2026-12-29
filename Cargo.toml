@@ -1,5 +1,5 @@
 [workspace]
-members = ["abi", "kernel"]
+members = ["abi", "kernel", "userspace/libs/libmounty"]
 resolver = "2"
 
 [workspace.package]

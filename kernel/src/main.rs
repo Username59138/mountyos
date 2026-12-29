@@ -16,6 +16,7 @@ mod mm;
 mod sched;
 mod sync;
 mod syscall;
+mod tar;
 mod user;
 mod vfs;
 

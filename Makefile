@@ -30,15 +30,37 @@ $(LIMINE)/.ready: $(ARCHIVE)
 kernel: $(LIMINE)/.ready
 	cargo build --locked --release --workspace --target $(TARGET) $(FEATURES)
 
-build/init: userspace/init/main.rs abi/src/syscall.rs abi/user.ld rust-toolchain.toml
-	mkdir -p build
-	rustc --edition=2021 --target=$(TARGET) -Cpanic=abort -Cstrip=symbols -Copt-level=s \
-	    -Crelocation-model=static -Ccode-model=small -Clink-arg=--no-pie \
-	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 userspace/init/main.rs -o build/init
+USER_FLAGS := --edition=2021 --target=$(TARGET) -Cpanic=abort -Copt-level=s \
+    -Crelocation-model=static -Ccode-model=small
 
-image: kernel build/init
+build/user/libmounty_abi.rlib: abi/src/lib.rs abi/src/syscall.rs rust-toolchain.toml
+	mkdir -p build/user
+	rustc $(USER_FLAGS) --crate-name mounty_abi --crate-type rlib abi/src/lib.rs -o $@
+
+build/user/libmounty.rlib: userspace/libs/libmounty/src/lib.rs userspace/libs/libmounty/src/sys.rs \
+    userspace/libs/libmounty/src/io.rs userspace/libs/libmounty/src/args.rs \
+    userspace/libs/libmounty/src/heap.rs build/user/libmounty_abi.rlib
+	mkdir -p build/user
+	rustc $(USER_FLAGS) --crate-name libmounty --crate-type rlib \
+	    --extern mounty_abi=build/user/libmounty_abi.rlib \
+	    userspace/libs/libmounty/src/lib.rs -o $@
+
+build/init: userspace/init/main.rs build/user/libmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/libmounty.rlib \
+	    userspace/init/main.rs -o build/init
+
+build/initramfs.tar: build/init
+	rm -rf build/initramfs
+	mkdir -p build/initramfs
+	cp build/init build/initramfs/init
+	$(TAR) --format=ustar -cf build/initramfs.tar -C build/initramfs .
+
+image: kernel build/initramfs.tar
 	mkdir -p $(ROOT)/boot/limine $(ROOT)/EFI/BOOT
-	cp $(ELF) build/init $(ROOT)/boot/
+	cp $(ELF) build/initramfs.tar $(ROOT)/boot/
 	cp boot/limine.conf $(LIMINE)/limine-bios.sys $(LIMINE)/limine-bios-cd.bin $(LIMINE)/limine-uefi-cd.bin $(ROOT)/boot/limine/
 	cp $(LIMINE)/BOOTX64.EFI $(ROOT)/EFI/BOOT/
 	cp $(LIMINE)/LICENSE $(ROOT)/boot/limine/
@@ -51,7 +73,7 @@ image: kernel build/init
 run: image
 	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
 
-test: image test-vfs test-elf
+test: image test-vfs test-elf test-tar test-libmounty
 	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
@@ -89,8 +111,23 @@ test-vfs:
 	rustc --edition 2021 --test tests/vfs.rs --extern mounty_abi=build/libmounty_abi.rlib -o build/vfs-tests
 	build/vfs-tests
 
-.PHONY: test-elf
+.PHONY: test-elf test-tar test-libmounty
 test-elf:
 	mkdir -p build
 	rustc --edition 2021 --test tests/elf.rs -o build/elf-tests
 	build/elf-tests
+
+test-tar:
+	mkdir -p build
+	rustc --edition 2021 --test tests/tar.rs -o build/tar-tests
+	build/tar-tests
+
+test-libmounty:
+	mkdir -p build
+	rustc --edition 2021 --crate-name mounty_abi --crate-type rlib abi/src/lib.rs -o build/libmounty_abi.rlib
+	rustc --edition 2021 --crate-name libmounty --crate-type rlib \
+	    --extern mounty_abi=build/libmounty_abi.rlib \
+	    userspace/libs/libmounty/src/lib.rs -o build/libmounty.rlib
+	rustc --edition 2021 --test tests/libmounty.rs -L dependency=build \
+	    --extern libmounty=build/libmounty.rlib -o build/libmounty-tests
+	build/libmounty-tests

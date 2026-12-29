@@ -359,14 +359,52 @@ fn exercise(ns: &Namespace) {
     }
 }
 
+fn ensure_parents(ns: &Namespace, path: &str) {
+    for (i, _) in path.match_indices('/') {
+        if i == 0 {
+            continue;
+        }
+        match ns.create(&path[..i], Kind::Dir) {
+            Ok(()) | Err(vfs::Error::Exists) => (),
+            Err(err) => panic!("initramfs parent {path}: {err:?}"),
+        }
+    }
+}
+
+fn unpack_initramfs(ns: &Namespace, archive: &[u8]) -> usize {
+    let entries = crate::tar::parse(archive).expect("invalid initramfs archive");
+    let count = entries.len();
+    for entry in entries {
+        ensure_parents(ns, &entry.path);
+        match entry.kind {
+            crate::tar::EntryKind::Dir => match ns.create(&entry.path, Kind::Dir) {
+                Ok(()) | Err(vfs::Error::Exists) => (),
+                Err(err) => panic!("initramfs dir {}: {err:?}", entry.path),
+            },
+            crate::tar::EntryKind::File => {
+                ns.create(&entry.path, Kind::File)
+                    .expect("initramfs create file");
+                if !entry.data.is_empty() {
+                    ns.open(&entry.path)
+                        .expect("initramfs open file")
+                        .write(entry.data)
+                        .expect("initramfs write file");
+                }
+            }
+        }
+    }
+    count
+}
+
 fn boot_init(ns: &Namespace) {
-    let image = hal::initial_image().expect("missing or invalid init module");
+    let archive = hal::initial_image().expect("missing or invalid initramfs module");
     let sys = vfs::Group::new();
     ns.create("/proc", Kind::Dir).unwrap();
     sys.publish(ns, "/proc/sys").unwrap();
     ns.console("/cons").unwrap();
-    ns.create("/init", Kind::File).unwrap();
-    ns.open("/init").unwrap().write(image).unwrap();
+    let count = unpack_initramfs(ns, archive);
+    console::ok();
+    println!("initramfs: unpacked {count} entries");
     let mut tasks = Tasks::default();
     assert_eq!(
         tasks.spawn(0, &sys, ns, ns.bind(0).unwrap(), "/init", &[]),
