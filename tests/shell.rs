@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 extern crate alloc;
 
-#[path = "../userspace/shell/lang.rs"]
+#[path = "../userspace/shell/lang/mod.rs"]
 mod lang;
 
 use lang::{needs_more_input, ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo, Value};

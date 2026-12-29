@@ -2,12 +2,14 @@
 
 A small, Plan 9-inspired operating system built around namespaces and capabilities.
 
-**0.0.1 · Kernel bring-up** — Limine loads a freestanding x86-64 kernel.
+**0.0.1 · Kernel bring-up & early userspace** — Limine loads a freestanding x86-64 kernel
+and a USTAR `tar` initramfs.
 It manages physical and virtual memory and preempts kernel threads on one CPU.
-The in-memory VFS supports mount namespaces, delegation and copy-on-write.
+The in-memory VFS supports mount namespaces, delegation, copy-on-write and a console node (`/cons`).
 The kernel runs static ELF64 programs in Ring 3, preempts user processes
 and implements the 17 calls in the [draft ABI](docs/KERNEL.md#6-kernel-abi).
-A small [init](userspace/init/main.rs) creates the first distribution directories.
+A persistent [init](userspace/init/main.rs) (PID 1) supervises an interactive non-POSIX
+[shell](userspace/shell/main.rs) (`/apps/sh`) built on [libmounty](userspace/libs/libmounty/).
 
 ![MountyOS 0.0.1 booting in QEMU](docs/boot.png)
 
@@ -21,8 +23,8 @@ A small [init](userspace/init/main.rs) creates the first distribution directorie
 - A new four-level page table keeps the upper-half boot mappings and reserves
   a separate slot for kernel allocations. The kernel tests mapping, translation,
   rollback and unmapping before enabling the dynamic kernel heap.
-- The 8259 PIC delivers PIT ticks at about 100 Hz. IRQ0 is the only enabled
-  device interrupt. The round-robin scheduler grows its worker table on demand
+- The 8259 PIC delivers PIT ticks at about 100 Hz (IRQ0), PS/2 keyboard input (IRQ1)
+  and COM1 serial input (IRQ4). The round-robin scheduler grows its worker table on demand
   and assigns each worker a guarded 64 KiB stack.
 - The VFS exercises directory listings, file handles, read-only mounts,
   RAM overlays and revocation. After checking that all temporary allocations
@@ -36,8 +38,10 @@ A small [init](userspace/init/main.rs) creates the first distribution directorie
 - A parent prepares files in a child namespace, starts a spinning child,
   regains the CPU and removes the child through its process group. A second
   child exchanges requests and shared pages with a userspace service.
-- After these isolated checks, PID 1 initializes the RAM filesystem and exits.
-  The kernel then idles or enters the optional TTY echo test.
+- After these isolated checks, the kernel unpacks `initramfs.tar` into the RAM VFS,
+  publishes `/proc/sys` and `/cons`, and launches persistent PID 1 (`/init`).
+  `init` creates the initial directories, binds `/io/stdin` and `/io/stdout`,
+  prints `MOUNTY_BOOT_OK`, adopts orphaned processes and supervises `/apps/sh`.
 
 Two test threads each wait for the other to start without yielding. The kernel
 checks their stack contents and verifies that all stack frames were reclaimed
@@ -108,10 +112,11 @@ With the first local ID, a launcher can make `/ns/1/cfg`, create
   revokes paths through it. Running children retain their bindings.
 
 Process groups appear as directories. A session can receive `/proc/sys`
-read-only and its own group writable. Each PID exposes `status`, `memory`
-and `priority`. Removing a writable PID directory terminates that process.
-Unmounting a PID hides its path. Applications can implement graceful shutdown
-through their own service protocols.
+read-only and its own group writable. Each PID exposes `status`, `memory`,
+`priority` and read-only `wait` (blocks until exit and returns the stop status).
+Retiring a parent reparents its live children to PID 1. Removing a writable PID
+directory terminates that process. Unmounting a PID hides its path. Applications
+can implement graceful shutdown through their own service protocols.
 
 ## Ring 3 and the draft ABI
 
@@ -122,21 +127,29 @@ A server registers a path with `serve` and uses its descriptor to handle
 client operations. The [kernel specification](docs/KERNEL.md#6-kernel-abi)
 describes the wire format, limits and current error behavior.
 
-This is an experimental single-CPU kernel. It has no persistent
-storage, interactive shell, account manager or dynamic linker.
+This is an experimental single-CPU kernel with an early interactive shell (`/apps/sh`).
+It has no persistent storage, account manager, networking or dynamic linker yet.
 
-## Early TTY
+## Console and interactive shell (`/apps/sh`)
 
-Kernel code can use `print!` and `println!` with Rust formatting. They write to
-COM1 and, when available, a 32-bit RGB framebuffer. The screen supports printable
-ASCII, line wrapping, scrolling, tabs, carriage return and backspace. The serial
-output retains UTF-8. Output continues over COM1 without a graphics adapter.
+Kernel output and `/cons` write to COM1 and, when available, a 32-bit RGB framebuffer
+with ANSI CSI support (clear screen, erase-to-EOL, cursor motion) and an underline cursor.
+Input arrives simultaneously from the PS/2 keyboard (IRQ1, Set 1 US QWERTY with arrows,
+Home/End, Delete, Shift/Caps/Ctrl) and COM1 (IRQ4).
 
-Run `make tty` to build `build/tty.iso` and start an interactive serial echo
-test in your host terminal. Type text to see it echoed. Ctrl-D halts the guest
-and Ctrl-C exits QEMU. This diagnostic image polls COM1. The default ISO
-idles with `hlt` between timer interrupts. Keyboard drivers,
-a userspace TTY service and a shell are future work.
+`init` mounts `/cons` into `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`) for `/apps/sh`
+and restarts `/apps/sh` if it exits. The shell uses a small non-POSIX expression language:
+
+```js
+to_hello = "world"
+def hello(x) { return f"Hello, {x}!" }
+echo(hello(to_hello))
+out = /apps/echo("from_elf")
+rc = /apps/echo("--exit", "7", output="exit-code")
+```
+
+Run `make run` to boot into `/apps/sh` (type directly in the QEMU window or host terminal).
+Run `make tty` to build the standalone diagnostic `build/tty.iso` serial echo image.
 
 ### Kernel panic
 
@@ -149,8 +162,9 @@ fixed serial message. The test image intentionally triggers the screen below.
 ## Verify
 
 ```sh
-cargo fmt --all -- --check
+make fmt-check
 make test
+make test-shell
 python3 tests/boot.py build/mountyos.iso --uefi /usr/share/OVMF/OVMF_CODE_4M.fd
 make test-tty
 make test-panic
@@ -159,16 +173,11 @@ make test-exceptions
 
 Tests use QEMU software emulation and Python 3.11 or later. Each run has
 a 30-second boot deadline. Adjust the OVMF path for your distribution.
-Run `make test-vfs` for the host-only filesystem tests. They cover all nine
-mount mode combinations, nested mounts, whiteouts, stale handles, revocation,
-shared mount tables, child namespace paths and process group permissions.
-Run `make test-elf` to check malformed images, segment bounds, entry points
-and page permissions. `make test` runs both suites and the text renderer tests. QEMU checks normal and
-panic boots with and without VGA, plus a serial input round trip. The panic
-test builds a separate `build/panic.iso`. The exception tests trigger a CPU
-divide error in `build/divide.iso` and [read a freshly unmapped page](docs/fault.png) in
-`build/fault.iso`. They check the register dump and compare CR2 with the
-unmapped address. Use `make clean` to remove build outputs.
+Host-only targets (`make test-vfs`, `make test-elf`, `make test-tar`, `make test-libmounty`,
+`make test-shell-lang`) cover VFS delegations/revocation/procfs/console, ELF64 validation,
+USTAR initramfs parsing, `libmounty` args/heap, the `sh` language engine and the framebuffer
+terminal renderer. `make test` runs all host suites plus QEMU boots at 256M, 64M and 16M OOM.
+`make test-shell` drives `/apps/sh` interactively over COM1 and verifies PID 1 respawn.
 
 ## Design
 

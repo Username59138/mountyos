@@ -12,7 +12,7 @@ ROOT := build/iso-root
 QEMU ?= qemu-system-x86_64
 TAR ?= tar
 
-.PHONY: all kernel image run test test-panic test-exceptions clean
+.PHONY: all kernel image run test test-panic test-exceptions fmt-check clean
 all: image
 
 $(ARCHIVE):
@@ -52,7 +52,11 @@ build/init: userspace/init/main.rs build/user/libmounty.rlib abi/user.ld rust-to
 	    -L dependency=build/user --extern libmounty=build/user/libmounty.rlib \
 	    userspace/init/main.rs -o build/init
 
-build/sh: userspace/shell/main.rs userspace/shell/lang.rs build/user/libmounty.rlib abi/user.ld rust-toolchain.toml
+SHELL_SRCS := userspace/shell/main.rs userspace/shell/lang/mod.rs \
+    userspace/shell/lang/ast.rs userspace/shell/lang/lex.rs \
+    userspace/shell/lang/parse.rs userspace/shell/lang/builtins.rs
+
+build/sh: $(SHELL_SRCS) build/user/libmounty.rlib abi/user.ld rust-toolchain.toml
 	mkdir -p build
 	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
 	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
@@ -106,6 +110,14 @@ test-exceptions:
 	python3 tests/boot.py build/divide.iso --qemu $(QEMU) --divide
 	$(MAKE) image FEATURES="--features fault-test" ISO=build/fault.iso
 	python3 tests/boot.py build/fault.iso --qemu $(QEMU) --fault
+
+STANDALONE_RS := userspace/init/main.rs $(SHELL_SRCS) userspace/utils/echo.rs \
+    tests/elf.rs tests/libmounty.rs tests/ring3.rs tests/shell.rs tests/tar.rs \
+    tests/terminal.rs tests/vfs.rs
+
+fmt-check:
+	cargo fmt --all -- --check
+	rustfmt --edition 2021 --check $(STANDALONE_RS)
 
 clean:
 	rm -rf build target

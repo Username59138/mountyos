@@ -6,7 +6,12 @@
 
 MountyOS builds each process's environment from the VFS subtrees available to it. For example, a browser receives its program files at `/self/base` and one profile at `/self/data`. Userspace selects the profile, connects services and applies privacy rules.
 
-The implemented [init](../userspace/init/main.rs) currently creates `/apps`, `/cfg`, `/srv`, `/users` and `/tmp` and exits. Session creation and the remaining distribution components below are planned.
+Currently implemented userspace components:
+- [libmounty](../userspace/libs/libmounty/) (`MIT`): freestanding Rust wrappers for all 17 syscalls, RAII `Fd`/`Ns`, `/io/stdin` & `/io/stdout` helpers, NUL-separated `Args` and an optional `mmap`-backed `Heap` allocator.
+- [init](../userspace/init/main.rs): persistent PID 1 that creates `/apps`, `/cfg`, `/srv`, `/users`, `/tmp` and `/io`, mounts `/cons` at `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`), supervises `/apps/sh` via `/proc/sys/<pid>/wait` and adopts orphaned processes.
+- [shell](../userspace/shell/) (`/apps/sh`): interactive non-POSIX expression shell with variables, f-strings (`f"Hello, {x}!"`), `def` functions, `if`/`else`, `for`/`while`/`loop`, `/apps/...(...)` calls, `output="exit-code"|"text"|"both"`, `clear()`, cursor editing and command history, plus `/apps/echo` ([echo.rs](../userspace/utils/echo.rs)).
+
+User accounts, `login`, `userd`, `mpm`/`mpmd` and the remaining distribution components below are planned.
 
 ## 1. Distribution components
 
@@ -41,6 +46,7 @@ These paths describe what a process sees. The same path can expose different con
 | `/apps` | Directories for installed programs and accessible profiles |
 | `/cfg` | System configuration |
 | `/users` | Home directories filtered by visibility rules |
+| `/io` | Standard I/O endpoints mounted per process (`/io/stdin` read-only, `/io/stdout` writable) |
 | `/self` | The application environment assembled by the launcher |
 
 At startup, `init` grants daemons the resources they need. At sign-in, `login` obtains account information from `userd`, builds the environment and starts a shell or graphical session. Bob's shell expands `~` to `/users/bob`.

@@ -22,8 +22,10 @@ jobs:
           rm -rf build/limine
       - name: Check formatting and boot with SeaBIOS
         run: |
-          cargo fmt --all -- --check
+          make fmt-check
           make test
+      - name: Check interactive shell and PID 1 supervision
+        run: make test-shell
       - name: Boot with UEFI
         run: python3 tests/boot.py build/mountyos.iso --uefi /usr/share/OVMF/OVMF_CODE_4M.fd
       - name: Check serial input and echo
