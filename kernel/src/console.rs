@@ -79,7 +79,7 @@ pub fn write_bytes(bytes: &[u8]) {
 }
 
 struct Input {
-    buf: [u8; 256],
+    buf: [u8; 1024],
     head: usize,
     tail: usize,
     lshift: bool,
@@ -183,7 +183,7 @@ impl Input {
 }
 
 static INPUT: IrqCell<Input> = IrqCell::new(Input {
-    buf: [0; 256],
+    buf: [0; 1024],
     head: 0,
     tail: 0,
     lshift: false,

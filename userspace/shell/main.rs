@@ -212,16 +212,21 @@ impl Host for OsHost {
         opts: &ExecOptions,
     ) -> Result<ExecResult, String> {
         let capture = matches!(opts.output, OutputMode::Text | OutputMode::Both);
-        let mut capture_path: Option<String> = None;
+        let needs_io_edit = capture || opts.stdin.is_some() || opts.stdout.is_some();
+        let custom_ns = opts.ns.filter(|&id| id != abi::NS_SELF);
+        if custom_ns.is_some() && needs_io_edit {
+            return Err(String::from(
+                "cannot capture or redirect stdin/stdout on a custom ns; mount /io/* in that ns or use output=\"exit-code\"/\"stream\"",
+            ));
+        }
 
-        let owned_ns = if opts.ns.is_none() {
+        let mut capture_path: Option<String> = None;
+        let owned_ns = if custom_ns.is_none() {
             Some(Ns::clone_self().map_err(|e| fmt_err("ns_clone", e))?)
         } else {
             None
         };
-        let target_ns = opts
-            .ns
-            .unwrap_or_else(|| owned_ns.as_ref().expect("cloned ns").id());
+        let target_ns = custom_ns.unwrap_or_else(|| owned_ns.as_ref().expect("cloned ns").id());
 
         if let Some(stdin_src) = &opts.stdin {
             let _ = sys::unmount(target_ns, io::STDIN_PATH);
@@ -413,6 +418,12 @@ fn read_key(stdin: &Fd, prev_cr: &mut bool) -> Option<Key> {
     }
 }
 
+enum ReadStatus {
+    Line,
+    Cancel,
+    Eof,
+}
+
 fn read_line(
     stdin: &Fd,
     stdout: &mut Fd,
@@ -420,7 +431,7 @@ fn read_line(
     history: &[String],
     out: &mut String,
     prev_cr: &mut bool,
-) -> bool {
+) -> ReadStatus {
     out.clear();
     let mut buf: Vec<u8> = Vec::new();
     let mut cursor = 0usize;
@@ -429,7 +440,7 @@ fn read_line(
 
     loop {
         let Some(key) = read_key(stdin, prev_cr) else {
-            return false;
+            return ReadStatus::Eof;
         };
         match key {
             Key::Enter => {
@@ -437,16 +448,16 @@ fn read_line(
                 if let Ok(s) = core::str::from_utf8(&buf) {
                     out.push_str(s);
                 }
-                return true;
+                return ReadStatus::Line;
             }
             Key::CtrlC => {
                 let _ = stdout.write_all(b"^C\n");
-                return true;
+                return ReadStatus::Cancel;
             }
             Key::CtrlD => {
                 if buf.is_empty() {
                     let _ = stdout.write_all(b"\n");
-                    return false;
+                    return ReadStatus::Eof;
                 }
             }
             Key::CtrlL => {
@@ -560,7 +571,7 @@ pub extern "C" fn _start() -> ! {
             String::from(".. ")
         };
         shell.host.write_out(&prompt);
-        if !read_line(
+        match read_line(
             &stdin,
             &mut shell.host.stdout,
             &prompt,
@@ -568,7 +579,12 @@ pub extern "C" fn _start() -> ! {
             &mut line,
             &mut prev_cr,
         ) {
-            sys::exit(0);
+            ReadStatus::Eof => sys::exit(0),
+            ReadStatus::Cancel => {
+                pending.clear();
+                continue;
+            }
+            ReadStatus::Line => (),
         }
         if line.is_empty() && pending.is_empty() {
             continue;

@@ -100,9 +100,12 @@ fn wait_pid(pid: u64, out: &mut [u8]) -> usize {
     total
 }
 
-fn run_shell(stdout: &mut Fd) {
+fn run_shell(stdout: &mut Fd, stdin: &Fd) {
     let Ok(sh_ns) = Ns::clone_self() else {
         let _ = writeln!(stdout, "[init] failed to clone namespace for {SHELL_PATH}");
+        let _ = writeln!(stdout, "[init] press any key to retry");
+        let mut b = [0u8; 1];
+        let _ = stdin.read(&mut b);
         return;
     };
     let _ = sh_ns.unmount("/cons");
@@ -110,6 +113,9 @@ fn run_shell(stdout: &mut Fd) {
         Ok(pid) => pid,
         Err(err) => {
             let _ = writeln!(stdout, "[init] failed to spawn {SHELL_PATH} ({err})");
+            let _ = writeln!(stdout, "[init] press any key to retry");
+            let mut b = [0u8; 1];
+            let _ = stdin.read(&mut b);
             return;
         }
     };
@@ -155,7 +161,7 @@ pub extern "C" fn _start() -> ! {
     let mut scratch = [0u8; 64];
     loop {
         if sys::stat(SHELL_PATH).is_ok() {
-            run_shell(&mut stdout);
+            run_shell(&mut stdout, &stdin);
         } else {
             // No shell installed yet: sleep on console input while PID 1 stays alive.
             let _ = stdin.read(&mut scratch);

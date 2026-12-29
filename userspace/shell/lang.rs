@@ -1851,7 +1851,7 @@ fn check_no_kwargs(name: &str, kwargs: &[(String, Value)]) -> Result<(), String>
 
 fn parse_mode(val: &Value) -> Result<u8, String> {
     match val {
-        Value::Int(0) | Value::Str(_) if matches!(val, Value::Int(0)) => Ok(0),
+        Value::Int(0) => Ok(0),
         Value::Int(1) => Ok(1),
         Value::Int(2) => Ok(2),
         Value::Str(s) if s == "read" || s == "r" => Ok(0),
