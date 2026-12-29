@@ -52,10 +52,26 @@ build/init: userspace/init/main.rs build/user/libmounty.rlib abi/user.ld rust-to
 	    -L dependency=build/user --extern libmounty=build/user/libmounty.rlib \
 	    userspace/init/main.rs -o build/init
 
-build/initramfs.tar: build/init
+build/sh: userspace/shell/main.rs userspace/shell/lang.rs build/user/libmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/libmounty.rlib \
+	    userspace/shell/main.rs -o build/sh
+
+build/echo: userspace/utils/echo.rs build/user/libmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/libmounty.rlib \
+	    userspace/utils/echo.rs -o build/echo
+
+build/initramfs.tar: build/init build/sh build/echo
 	rm -rf build/initramfs
-	mkdir -p build/initramfs
+	mkdir -p build/initramfs/bin
 	cp build/init build/initramfs/init
+	cp build/sh build/initramfs/bin/sh
+	cp build/echo build/initramfs/bin/echo
 	$(TAR) --format=ustar -cf build/initramfs.tar -C build/initramfs .
 
 image: kernel build/initramfs.tar
@@ -73,7 +89,7 @@ image: kernel build/initramfs.tar
 run: image
 	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
 
-test: image test-vfs test-elf test-tar test-libmounty
+test: image test-vfs test-elf test-tar test-libmounty test-shell-lang
 	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
@@ -94,7 +110,7 @@ test-exceptions:
 clean:
 	rm -rf build target
 
-.PHONY: tty tty-image test-tty
+.PHONY: tty tty-image test-tty test-shell
 tty-image:
 	$(MAKE) image FEATURES="--features tty-echo" ISO=build/tty.iso
 
@@ -104,6 +120,9 @@ tty: tty-image
 test-tty: tty-image
 	python3 tests/boot.py build/tty.iso --qemu $(QEMU) --echo
 
+test-shell: image
+	python3 tests/boot.py $(ISO) --qemu $(QEMU) --shell
+
 .PHONY: test-vfs
 test-vfs:
 	mkdir -p build
@@ -111,7 +130,7 @@ test-vfs:
 	rustc --edition 2021 --test tests/vfs.rs --extern mounty_abi=build/libmounty_abi.rlib -o build/vfs-tests
 	build/vfs-tests
 
-.PHONY: test-elf test-tar test-libmounty
+.PHONY: test-elf test-tar test-libmounty test-shell-lang
 test-elf:
 	mkdir -p build
 	rustc --edition 2021 --test tests/elf.rs -o build/elf-tests
@@ -131,3 +150,8 @@ test-libmounty:
 	rustc --edition 2021 --test tests/libmounty.rs -L dependency=build \
 	    --extern libmounty=build/libmounty.rlib -o build/libmounty-tests
 	build/libmounty-tests
+
+test-shell-lang:
+	mkdir -p build
+	rustc --edition 2021 --test tests/shell.rs -o build/shell-tests
+	build/shell-tests

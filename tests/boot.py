@@ -16,6 +16,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--panic", action="store_true")
     modes.add_argument("--echo", action="store_true")
+    modes.add_argument("--shell", action="store_true")
     modes.add_argument("--divide", action="store_true")
     modes.add_argument("--fault", action="store_true")
     parser.add_argument("--ram", default="256M", help="guest RAM size for QEMU")
@@ -28,6 +29,8 @@ def main():
     forbidden = "MOUNTY_BOOT_OK" if fatal else "MOUNTY_PANIC"
     if args.echo:
         expected = "End of input. CPU halted."
+    if args.shell:
+        expected = "SHELL_TEST_DONE"
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "serial.log"
         cmd = [
@@ -53,6 +56,35 @@ def main():
                         vm.stdin.write(b"tty\t0\r\nHello!\x7f?\r\x04")
                         vm.stdin.flush()
                         sent = True
+                    if args.shell and not sent and "MountyOS sh" in data and "> " in data:
+                        lines = [
+                            b'to_hello = "world"\n',
+                            b'def hello(x) { return f"Hello, {x}!" }\n',
+                            b'echo(hello(to_hello))\n',
+                            b's = 0\n',
+                            b'for i in [1, 2, 3] { s = s + i }\n',
+                            b'while s < 10 { s = s + 1 }\n',
+                            b'loop { s = s + 1; if s == 12 { break } }\n',
+                            b'echo(f"sum={s}")\n',
+                            b'out = /bin/echo("from_elf")\n',
+                            b'rc = /bin/echo("--exit", "7", output="exit-code")\n',
+                            b'echo(f"elf={out} rc={rc}")\n',
+                            b'exit(0)\n',
+                        ]
+                        for line in lines:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            time.sleep(0.05)
+                        sent = "first"
+                    if (
+                        args.shell
+                        and sent == "first"
+                        and "[init] /bin/sh (pid 2) stopped: exit 0" in data
+                        and data.count("MountyOS sh") >= 2
+                    ):
+                        vm.stdin.write(b'echo("SHELL_TEST_DONE")\n')
+                        vm.stdin.flush()
+                        sent = "done"
                     time.sleep(0.05)
             finally:
                 vm.terminate()
@@ -110,6 +142,16 @@ def main():
         markers.extend(["MOUNTY_PANIC: panicked at kernel/src/main.rs:", "intentional boot test"])
     if args.echo:
         markers.extend(["MOUNTY_BOOT_OK", "tty\t0\nHello!\x08 \x08?\n"])
+    if args.shell:
+        markers.extend([
+            "MOUNTY_BOOT_OK",
+            "MountyOS sh",
+            "Hello, world!",
+            "sum=12",
+            "elf=from_elf rc=7",
+            "[init] /bin/sh (pid 2) stopped: exit 0",
+            "SHELL_TEST_DONE",
+        ])
     if forbidden in data or not all(message in data for message in markers):
         raise SystemExit("Boot test failed: unexpected or incomplete serial output")
 

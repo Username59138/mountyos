@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-3.0-only
+extern crate alloc;
+
+#[path = "../userspace/shell/lang.rs"]
+mod lang;
+
+use lang::{needs_more_input, ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+struct MockHost {
+    out: String,
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, String>,
+    execs: Vec<(String, Vec<String>, ExecOptions)>,
+    exited: Option<i32>,
+}
+
+impl MockHost {
+    fn new() -> Self {
+        let mut h = Self::default();
+        h.dirs.insert(String::from("/"));
+        h.dirs.insert(String::from("/bin"));
+        h.dirs.insert(String::from("/apps"));
+        h.files
+            .insert(String::from("/bin/tool"), String::from("ELF"));
+        h.files
+            .insert(String::from("/apps/greet"), String::from("ELF"));
+        h
+    }
+}
+
+impl Host for MockHost {
+    fn write_out(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+
+    fn ls(&mut self, path: &str) -> Result<Vec<String>, String> {
+        if !self.dirs.contains(path) {
+            return Err(format!("not a dir: {path}"));
+        }
+        let prefix = if path == "/" {
+            String::from("/")
+        } else {
+            format!("{path}/")
+        };
+        let mut out = BTreeSet::new();
+        for p in self.dirs.iter().chain(self.files.keys()) {
+            if let Some(rest) = p.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    out.insert(rest.to_string());
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("missing {path}"))
+    }
+
+    fn write_file(&mut self, path: &str, data: &str) -> Result<(), String> {
+        self.files.insert(path.into(), data.into());
+        Ok(())
+    }
+
+    fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
+        if self.dirs.contains(path) {
+            return Ok(StatInfo {
+                size: 0,
+                is_dir: true,
+                mode: 1,
+            });
+        }
+        if let Some(f) = self.files.get(path) {
+            return Ok(StatInfo {
+                size: f.len() as u64,
+                is_dir: false,
+                mode: 1,
+            });
+        }
+        Err(format!("ENOENT {path}"))
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        self.dirs.insert(path.into());
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        self.files.remove(path);
+        self.dirs.remove(path);
+        Ok(())
+    }
+
+    fn ns_create(&mut self) -> Result<u64, String> {
+        Ok(1)
+    }
+
+    fn ns_clone(&mut self) -> Result<u64, String> {
+        Ok(2)
+    }
+
+    fn mount(&mut self, _: u64, _: &str, _: &str, _: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn unmount(&mut self, _: u64, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn restrict(&mut self, _: u64, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn ps(&mut self) -> Result<String, String> {
+        Ok(String::from("pid=1 parent=0\n"))
+    }
+
+    fn kill(&mut self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn prio(&mut self, _: u64, _: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn exec(
+        &mut self,
+        path: &str,
+        args: &[String],
+        opts: &ExecOptions,
+    ) -> Result<ExecResult, String> {
+        self.execs.push((path.into(), args.to_vec(), opts.clone()));
+        let joined = args.join("");
+        if opts.output == OutputMode::Stream {
+            self.out.push_str(&joined);
+            self.out.push('\n');
+        }
+        let code = if args.first().map(String::as_str) == Some("--fail") {
+            7
+        } else {
+            0
+        };
+        Ok(ExecResult { code, text: joined })
+    }
+
+    fn exit(&mut self, code: i32) {
+        self.exited = Some(code);
+    }
+}
+
+#[test]
+fn variables_echo_fstrings_and_def_functions() {
+    let mut sh = Shell::new(MockHost::new());
+    sh.eval_line(
+        r#"
+        to_hello = "world"
+        echo("Hello, ", to_hello, "!")
+        def hello(x) { return f"Hello, {x}!" }
+        echo(hello("MountyOS"))
+        a = 2
+        b = 3
+        echo(f"{a} + {b} = {a + b} {{ok}}")
+        "#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        sh.host.out,
+        "Hello, world!\nHello, MountyOS!\n2 + 3 = 5 {ok}\n"
+    );
+}
+
+#[test]
+fn loops_for_while_loop_break_continue_and_recursion() {
+    let mut sh = Shell::new(MockHost::new());
+    let val = sh
+        .eval_line(
+            r#"
+            total = 0
+            for x in [1, 2, 3, 4] {
+                total = total + x
+            }
+            i = 0
+            while i < 5 {
+                i = i + 1
+                if i == 3 { continue }
+                total = total + i
+            }
+            k = 0
+            loop {
+                k = k + 1
+                if k == 4 { break }
+            }
+            def fact(n) {
+                if n <= 1 { return 1 }
+                return n * fact(n - 1)
+            }
+            total + k + fact(5)
+            "#,
+            false,
+        )
+        .unwrap();
+    // total: (1+2+3+4)=10 + (1+2+4+5)=12 => 22; k=4; fact(5)=120 => 146
+    assert_eq!(val, Value::Int(146));
+}
+
+#[test]
+fn path_calls_versus_division_and_output_modes() {
+    let mut sh = Shell::new(MockHost::new());
+    let val = sh
+        .eval_line(
+            r#"
+            q = 20 / 4
+            /apps/greet("Hi")
+            s = /apps/greet("A", "B")
+            rc = tool("--fail", output="exit-code")
+            both = /bin/tool("--fail", output="both", ns=1, stdout="/tmp/out")
+            [q, s, rc, both]
+            "#,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        val,
+        Value::List(vec![
+            Value::Int(5),
+            Value::Str(String::from("AB")),
+            Value::Int(7),
+            Value::List(vec![Value::Int(7), Value::Str(String::from("--fail"))]),
+        ])
+    );
+    assert_eq!(sh.host.out, "Hi\n");
+    assert_eq!(sh.host.execs.len(), 4);
+    assert_eq!(sh.host.execs[0].0, "/apps/greet");
+    assert_eq!(sh.host.execs[0].2.output, OutputMode::Stream);
+    assert_eq!(sh.host.execs[1].2.output, OutputMode::Text);
+    assert_eq!(sh.host.execs[2].0, "/bin/tool");
+    assert_eq!(sh.host.execs[2].2.output, OutputMode::ExitCode);
+    assert_eq!(sh.host.execs[3].2.ns, Some(1));
+    assert_eq!(sh.host.execs[3].2.stdout.as_deref(), Some("/tmp/out"));
+}
+
+#[test]
+fn repl_autoprints_expressions_and_detects_multiline() {
+    assert!(needs_more_input("def f(x) {"));
+    assert!(!needs_more_input("def f(x) { return x }"));
+    assert!(!needs_more_input("echo(\"{\")"));
+
+    let mut sh = Shell::new(MockHost::new());
+    sh.eval_line("2 + 2", true).unwrap();
+    sh.eval_line("ls(\"/\")", true).unwrap();
+    sh.eval_line("x = 10", true).unwrap();
+    sh.eval_line("cd(\"/bin\")", false).unwrap();
+    assert_eq!(sh.cwd(), "/bin");
+    assert_eq!(sh.host.out, "4\n[\"apps\", \"bin\"]\n");
+}
