@@ -4,14 +4,37 @@ use super::ast::{BinOp, CallTarget, Expr, FSeg, Stmt, UnaryOp};
 use super::lex::{lex, FTokenPart, Token};
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 
+const MAX_PARSE_DEPTH: usize = 32;
+
 pub(super) struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     pub(super) fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self::with_depth(tokens, 0)
+    }
+
+    fn with_depth(tokens: Vec<Token>, depth: usize) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            depth,
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(String::from("expression nesting too deep"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -67,16 +90,21 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.enter()?;
         self.skip_newlines();
-        self.expect(&Token::LBrace)?;
-        let mut stmts = Vec::new();
-        self.skip_seps();
-        while !matches!(self.peek(), Some(Token::RBrace) | None) {
-            stmts.push(self.parse_stmt()?);
+        let res = (|| {
+            self.expect(&Token::LBrace)?;
+            let mut stmts = Vec::new();
             self.skip_seps();
-        }
-        self.expect(&Token::RBrace)?;
-        Ok(stmts)
+            while !matches!(self.peek(), Some(Token::RBrace) | None) {
+                stmts.push(self.parse_stmt()?);
+                self.skip_seps();
+            }
+            self.expect(&Token::RBrace)?;
+            Ok(stmts)
+        })();
+        self.leave();
+        res
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
@@ -317,7 +345,8 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
-        match self.next() {
+        self.enter()?;
+        let res = match self.next() {
             Some(Token::None) => Ok(Expr::None),
             Some(Token::True) => Ok(Expr::Bool(true)),
             Some(Token::False) => Ok(Expr::Bool(false)),
@@ -330,7 +359,7 @@ impl Parser {
                         FTokenPart::Lit(s) => segs.push(FSeg::Lit(s)),
                         FTokenPart::Expr(src) => {
                             let toks = lex(&src)?;
-                            let mut sub = Parser::new(toks);
+                            let mut sub = Parser::with_depth(toks, self.depth);
                             let expr = sub.parse_expr()?;
                             sub.skip_seps();
                             if sub.peek().is_some() {
@@ -394,6 +423,8 @@ impl Parser {
             }
             Some(other) => Err(format!("unexpected token {other:?}")),
             None => Err(String::from("unexpected end of input")),
-        }
+        };
+        self.leave();
+        res
     }
 }

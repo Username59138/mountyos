@@ -44,25 +44,7 @@ impl OsHost {
 }
 
 fn fmt_err(op: &str, code: isize) -> String {
-    let name = match code {
-        abi::ENOENT => "ENOENT",
-        abi::EIO => "EIO",
-        abi::EBADF => "EBADF",
-        abi::EAGAIN => "EAGAIN",
-        abi::ENOMEM => "ENOMEM",
-        abi::EACCES => "EACCES",
-        abi::EFAULT => "EFAULT",
-        abi::EBUSY => "EBUSY",
-        abi::EEXIST => "EEXIST",
-        abi::EISDIR => "EISDIR",
-        abi::EINVAL => "EINVAL",
-        abi::EMFILE => "EMFILE",
-        abi::EPIPE => "EPIPE",
-        abi::ENOSYS => "ENOSYS",
-        abi::ENOTEMPTY => "ENOTEMPTY",
-        _ => "ERR",
-    };
-    format!("{op}: {name} ({code})")
+    format!("{op}: {} ({code})", io::err_name(code))
 }
 
 impl Host for OsHost {
@@ -254,10 +236,34 @@ fn move_right(stdout: &mut Fd, n: usize) {
     }
 }
 
+fn flatten_history(code: &str) -> String {
+    let mut out = String::new();
+    for raw in code.lines() {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let needs_semi = !out.ends_with('{') && !out.ends_with(';') && !part.starts_with('}');
+            if needs_semi {
+                out.push_str("; ");
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 fn replace_line(stdout: &mut Fd, buf: &mut Vec<u8>, cursor: &mut usize, text: &str) {
     move_left(stdout, *cursor);
     buf.clear();
-    buf.extend_from_slice(text.as_bytes());
+    for &b in text.as_bytes() {
+        if b != b'\n' && b != b'\r' {
+            buf.push(b);
+        }
+    }
     let _ = stdout.write_all(buf);
     let _ = stdout.write_all(b"\x1b[K");
     *cursor = buf.len();
@@ -517,11 +523,13 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         let code = core::mem::take(&mut pending);
-        if history.last().map(String::as_str) != Some(code.as_str()) {
+        let hist_entry = flatten_history(&code);
+        if !hist_entry.is_empty() && history.last().map(String::as_str) != Some(hist_entry.as_str())
+        {
             if history.len() >= MAX_HISTORY {
                 history.remove(0);
             }
-            history.push(code.clone());
+            history.push(hist_entry);
         }
         if let Err(err) = shell.eval_line(&code, true) {
             let msg = format!("error: {err}\n");

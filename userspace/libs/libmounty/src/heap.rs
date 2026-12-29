@@ -170,10 +170,15 @@ impl<P> Heap<P> {
         }
     }
 
+    pub fn pager(&self) -> &P {
+        &self.pager
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        while self.busy.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        assert!(
+            !self.busy.swap(true, Ordering::Acquire),
+            "recursive heap borrow"
+        );
         // SAFETY: exclusive access granted by `busy`.
         let result = f(unsafe { &mut *self.state.get() });
         self.busy.store(false, Ordering::Release);

@@ -88,6 +88,15 @@ impl<H: Host> Shell<H> {
                     [Value::Int(a), Value::Int(b)] => (*a, *b),
                     _ => return Err(String::from("range() expects (end) or (start, end)")),
                 };
+                const MAX_RANGE: i64 = 10_000;
+                if end > start {
+                    let count = end
+                        .checked_sub(start)
+                        .ok_or_else(|| String::from("range() size overflow"))?;
+                    if count > MAX_RANGE {
+                        return Err(format!("range() exceeds maximum of {MAX_RANGE} items"));
+                    }
+                }
                 let mut out = Vec::new();
                 let mut cur = start;
                 while cur < end {
@@ -98,6 +107,9 @@ impl<H: Host> Shell<H> {
             }
             "pwd" => {
                 check_no_kwargs(name, kwargs)?;
+                if !args.is_empty() {
+                    return Err(String::from("pwd() takes no arguments"));
+                }
                 Value::Str(self.cwd.clone())
             }
             "cd" => {
@@ -261,6 +273,9 @@ impl<H: Host> Shell<H> {
             }
             "ps" => {
                 check_no_kwargs(name, kwargs)?;
+                if !args.is_empty() {
+                    return Err(String::from("ps() takes no arguments"));
+                }
                 let text = self.host.ps()?;
                 if in_stmt {
                     self.host.write_out(&text);
@@ -301,6 +316,9 @@ impl<H: Host> Shell<H> {
             }
             "help" => {
                 check_no_kwargs(name, kwargs)?;
+                if !args.is_empty() {
+                    return Err(String::from("help() takes no arguments"));
+                }
                 let mut msg = String::new();
                 let _ = writeln!(msg, "MountyOS sh:");
                 let _ = writeln!(

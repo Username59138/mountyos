@@ -263,8 +263,12 @@ impl Tasks {
                     blocked += 1;
                     if blocked >= self.ready.len() {
                         blocked = 0;
-                        if !console::has_input() {
-                            // SAFETY: IDT and PIC are live, outside any critical section.
+                        // SAFETY: mask IRQs across the emptiness check so an
+                        // input IRQ cannot race with `sti; hlt`.
+                        let flags = unsafe { hal::irq_save() };
+                        if console::has_input() {
+                            unsafe { hal::irq_restore(flags) };
+                        } else {
                             unsafe { hal::wait_interrupt() };
                         }
                     }

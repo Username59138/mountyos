@@ -14,38 +14,6 @@ use libmpm::resolve::{resolve_abs_into, OsProbe, PathBuf};
 
 const SHELL_APP: &str = "/apps/sh";
 
-struct StackBuf<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBuf<N> {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; N],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> Write for StackBuf<N> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let rem = N - self.len;
-        let take = s.len().min(rem);
-        self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
-        if take == s.len() {
-            Ok(())
-        } else {
-            Err(core::fmt::Error)
-        }
-    }
-}
-
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -66,7 +34,7 @@ fn count_adopted_orphans() -> usize {
         let Ok(pid_str) = core::str::from_utf8(raw) else {
             continue;
         };
-        let mut path = StackBuf::<64>::new();
+        let mut path = PathBuf::<64>::new();
         if write!(path, "/proc/sys/{pid_str}/status").is_err() {
             continue;
         }
@@ -84,7 +52,7 @@ fn count_adopted_orphans() -> usize {
 }
 
 fn wait_pid(pid: u64, out: &mut [u8]) -> usize {
-    let mut path = StackBuf::<64>::new();
+    let mut path = PathBuf::<64>::new();
     if write!(path, "/proc/sys/{pid}/wait").is_err() {
         return 0;
     }
@@ -101,32 +69,33 @@ fn wait_pid(pid: u64, out: &mut [u8]) -> usize {
     total
 }
 
+fn wait_retry(stdout: &mut Fd, stdin: &Fd, msg: &str) {
+    let _ = writeln!(stdout, "[init] {msg}");
+    let _ = writeln!(stdout, "[init] press any key to retry");
+    let mut b = [0u8; 1];
+    let _ = stdin.read(&mut b);
+}
+
 fn run_shell(stdout: &mut Fd, stdin: &Fd) {
     let mut bin = PathBuf::<128>::new();
     let is_app = match resolve_abs_into(&mut OsProbe, SHELL_APP, &mut bin) {
         Ok(is_app) => is_app,
         Err(_) => {
-            let _ = writeln!(stdout, "[init] failed to resolve {SHELL_APP}");
-            let _ = writeln!(stdout, "[init] press any key to retry");
-            let mut b = [0u8; 1];
-            let _ = stdin.read(&mut b);
+            wait_retry(stdout, stdin, "failed to resolve /apps/sh");
             return;
         }
     };
     let Ok(sh_ns) = Ns::clone_self() else {
-        let _ = writeln!(stdout, "[init] failed to clone namespace for {SHELL_APP}");
-        let _ = writeln!(stdout, "[init] press any key to retry");
-        let mut b = [0u8; 1];
-        let _ = stdin.read(&mut b);
+        wait_retry(stdout, stdin, "failed to clone namespace for /apps/sh");
         return;
     };
     let _ = sh_ns.unmount("/cons");
     if is_app {
-        let mut self_dir = StackBuf::<64>::new();
+        let mut self_dir = PathBuf::<64>::new();
         if write!(self_dir, "/ns/{}/self", sh_ns.id()).is_ok() {
             match sys::mkdir(self_dir.as_str()) {
                 Ok(()) | Err(abi::EEXIST) => {
-                    let mut base_dir = StackBuf::<128>::new();
+                    let mut base_dir = PathBuf::<128>::new();
                     if write!(base_dir, "{SHELL_APP}/base").is_ok() {
                         let _ = sh_ns.mount(base_dir.as_str(), "/self/base", MountMode::Read);
                     }
@@ -138,10 +107,13 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd) {
     let pid = match sys::spawn(bin.as_str(), sh_ns.id(), &[]) {
         Ok(pid) => pid,
         Err(err) => {
-            let _ = writeln!(stdout, "[init] failed to spawn {SHELL_APP} ({err})");
-            let _ = writeln!(stdout, "[init] press any key to retry");
-            let mut b = [0u8; 1];
-            let _ = stdin.read(&mut b);
+            let mut msg = PathBuf::<96>::new();
+            let _ = write!(
+                msg,
+                "failed to spawn {SHELL_APP}: {} ({err})",
+                io::err_name(err)
+            );
+            wait_retry(stdout, stdin, msg.as_str());
             return;
         }
     };

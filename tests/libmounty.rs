@@ -79,6 +79,8 @@ fn heap_splits_coalesces_reuses_and_unmaps_large_regions() {
     let p = unsafe { heap.alloc(big_small) };
     assert!(!p.is_null());
     unsafe { heap.dealloc(p, big_small) };
+    assert_eq!(heap.pager().maps.load(Ordering::Relaxed), 1);
+    assert_eq!(heap.pager().live_bytes.load(Ordering::Relaxed), 64 * 1024);
 
     // Direct mmap path for large (>= 32 KiB) and page-aligned allocations.
     let large = Layout::from_size_align(40 * 1024, 16).unwrap();
@@ -96,4 +98,7 @@ fn heap_splits_coalesces_reuses_and_unmaps_large_regions() {
     assert!(!ap.is_null());
     assert_eq!(ap as usize % 64, 0);
     unsafe { heap.dealloc(ap, aligned) };
+
+    // Both direct-mapped regions must be unmapped, leaving only the 64 KiB pool chunk.
+    assert_eq!(heap.pager().live_bytes.load(Ordering::Relaxed), 64 * 1024);
 }

@@ -92,3 +92,18 @@ fn rejects_traversal_unsupported_types_and_truncations() {
     truncated.truncate(512 + 3);
     assert_eq!(parse(&truncated), Err(Bounds));
 }
+
+#[test]
+fn parses_empty_archive_and_zero_byte_files() {
+    let empty = vec![0u8; 1024];
+    assert_eq!(parse(&empty).unwrap().len(), 0);
+
+    let mut archive = Vec::new();
+    push_entry(&mut archive, "", "empty.txt", b'0', &[]);
+    finish(&mut archive);
+    let entries = parse(&archive).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, "/empty.txt");
+    assert_eq!(entries[0].kind, File);
+    assert!(entries[0].data.is_empty());
+}

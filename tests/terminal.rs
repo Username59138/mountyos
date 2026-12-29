@@ -81,6 +81,11 @@ fn ansi_clear_cursor_motion_and_erase_eol() {
     assert_eq!(render("hello\nworld\x1b[2J\x1b[Hok"), render("ok"));
     assert_eq!(render("abcd\x1b[2DX\x1b[K"), render("abX"));
     assert_eq!(render("abcd\x1b[3D\x1b[1CX"), render("abXd"));
+    assert_eq!(render("top\nmid\nbot\x1b[2;2H\x1b[0J"), render("top\nm"));
+    assert_eq!(
+        render("01234567890123456\x1b[1DX"),
+        render("012345678901234X6")
+    );
 
     let mut with_cursor = Tty::new(128, 80, false);
     with_cursor.enable_cursor();

@@ -50,25 +50,7 @@ pub struct RunResult {
 }
 
 fn fmt_err(op: &str, code: isize) -> String {
-    let name = match code {
-        abi::ENOENT => "ENOENT",
-        abi::EIO => "EIO",
-        abi::EBADF => "EBADF",
-        abi::EAGAIN => "EAGAIN",
-        abi::ENOMEM => "ENOMEM",
-        abi::EACCES => "EACCES",
-        abi::EFAULT => "EFAULT",
-        abi::EBUSY => "EBUSY",
-        abi::EEXIST => "EEXIST",
-        abi::EISDIR => "EISDIR",
-        abi::EINVAL => "EINVAL",
-        abi::EMFILE => "EMFILE",
-        abi::EPIPE => "EPIPE",
-        abi::ENOSYS => "ENOSYS",
-        abi::ENOTEMPTY => "ENOTEMPTY",
-        _ => "ERR",
-    };
-    format!("{op}: {name} ({code})")
+    format!("{op}: {} ({code})", io::err_name(code))
 }
 
 fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
@@ -128,6 +110,18 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
         ));
     }
 
+    let mut arg_bytes = Vec::new();
+    for arg in args {
+        if arg.as_bytes().contains(&0) {
+            return Err(String::from("argument contains NUL byte"));
+        }
+        arg_bytes.extend_from_slice(arg.as_bytes());
+        arg_bytes.push(0);
+    }
+    if arg_bytes.len() > 4096 {
+        return Err(String::from("arguments exceed 4096 bytes"));
+    }
+
     let mut capture_path: Option<String> = None;
     let owned_ns = if custom_ns.is_none() {
         Some(Ns::clone_self().map_err(|e| fmt_err("ns_clone", e))?)
@@ -137,8 +131,12 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
     let target_ns = custom_ns.unwrap_or_else(|| owned_ns.as_ref().expect("cloned ns").id());
 
     if custom_ns.is_none() {
-        if let Resolved::App { base_dir, .. } = &resolved {
-            prepare_self_base(target_ns, base_dir);
+        match &resolved {
+            Resolved::App { base_dir, .. } => prepare_self_base(target_ns, base_dir),
+            Resolved::File(_) => {
+                // Direct binaries must not inherit the launcher's `/self/base`.
+                let _ = sys::unmount(target_ns, "/self/base");
+            }
         }
     }
 
@@ -165,24 +163,6 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
             return Err(fmt_err("mount capture", e));
         }
         capture_path = Some(tmp);
-    }
-
-    let mut arg_bytes = Vec::new();
-    for arg in args {
-        if arg.as_bytes().contains(&0) {
-            if let Some(tmp) = &capture_path {
-                let _ = sys::remove(tmp);
-            }
-            return Err(String::from("argument contains NUL byte"));
-        }
-        arg_bytes.extend_from_slice(arg.as_bytes());
-        arg_bytes.push(0);
-    }
-    if arg_bytes.len() > 4096 {
-        if let Some(tmp) = &capture_path {
-            let _ = sys::remove(tmp);
-        }
-        return Err(String::from("arguments exceed 4096 bytes"));
     }
 
     let spawn_res = sys::spawn(resolved.binary(), target_ns, &arg_bytes);

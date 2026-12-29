@@ -139,10 +139,12 @@ pub(super) fn open_wait(view: &nsfs::View<'_>) -> Result<Option<Waiter>> {
         return Ok(None);
     };
     let mount_path = &view.path[..view.path.len() - view.tail.len()];
-    view.ns.walk(mount_path)?.node.ok_or(Error::NotFound)?;
+    let mount_found = view.ns.walk(mount_path)?;
+    mount_found.node.ok_or(Error::NotFound)?;
     if view.grant.is_masked(view.tail) {
         return Err(Error::NotFound);
     }
+    let writable = !view.readonly && mount_found.mode != super::Mode::Read;
     let state = view.grant.proc_state().ok_or(Error::NotFound)?;
     if let Some(live) = state.borrow().live.get(&pid) {
         return Ok(Some(Waiter {
@@ -152,7 +154,11 @@ pub(super) fn open_wait(view: &nsfs::View<'_>) -> Result<Option<Waiter>> {
     }
     let mut state = state.borrow_mut();
     if let Some(index) = state.exited.iter().position(|(id, _, _)| *id == pid) {
-        let (_, _, done) = state.exited.remove(index).unwrap();
+        let done = if writable {
+            state.exited.remove(index).unwrap().2
+        } else {
+            state.exited[index].2.clone()
+        };
         return Ok(Some(Waiter {
             done,
             tail_len: view.tail.len(),

@@ -99,3 +99,24 @@ pub fn write_all(fd: u64, mut bytes: &[u8]) -> Result<(), isize> {
     }
     Ok(())
 }
+
+pub fn err_name(code: isize) -> &'static str {
+    match code {
+        abi::ENOENT => "ENOENT",
+        abi::EIO => "EIO",
+        abi::EBADF => "EBADF",
+        abi::EAGAIN => "EAGAIN",
+        abi::ENOMEM => "ENOMEM",
+        abi::EACCES => "EACCES",
+        abi::EFAULT => "EFAULT",
+        abi::EBUSY => "EBUSY",
+        abi::EEXIST => "EEXIST",
+        abi::EISDIR => "EISDIR",
+        abi::EINVAL => "EINVAL",
+        abi::EMFILE => "EMFILE",
+        abi::EPIPE => "EPIPE",
+        abi::ENOSYS => "ENOSYS",
+        abi::ENOTEMPTY => "ENOTEMPTY",
+        _ => "ERR",
+    }
+}

@@ -519,6 +519,15 @@ fn proc_reparents_orphans_and_delivers_wait_status() {
     group.retire(2, "exit 0\n");
     assert_eq!(get(&ns, "/proc/sys/3/status"), b"pid 3\nparent 1\n");
 
+    // Read-only /proc view can observe exit status without consuming it from the owner.
+    let ro_id = ns.ns_create().unwrap();
+    let ro = ns.target(ro_id).unwrap();
+    ns.mount(&ro, "/proc/sys", "/p", Read).unwrap();
+    let mut w2_ro = ro.open("/p/2/wait").unwrap();
+    assert_eq!(w2_ro.try_wait(&mut buf), Ok(Some(7)));
+    assert_eq!(&buf[..7], b"exit 0\n");
+    ns.close_ns(ro_id).unwrap();
+
     // Race-free wait: opening wait after exit still delivers the status once.
     let mut w2 = ns.open("/proc/sys/2/wait").unwrap();
     assert_eq!(w2.try_wait(&mut buf), Ok(Some(7)));
@@ -536,7 +545,7 @@ fn proc_reparents_orphans_and_delivers_wait_status() {
     let id = ns.ns_create().unwrap();
     let child = ns.target(id).unwrap();
     ns.mount(&child, "/proc/sys", "/p", Read).unwrap();
-    let mut w4_alias = ns.open("/ns/1/p/4/wait").unwrap();
+    let mut w4_alias = ns.open(&format!("/ns/{id}/p/4/wait")).unwrap();
     let mut w4_masked = child.open("/p/4/wait").unwrap();
     child.unmount("/p/4").unwrap();
     assert_eq!(w4_masked.try_wait(&mut buf), Err(Access));

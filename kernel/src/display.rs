@@ -121,6 +121,14 @@ impl Tty {
         rect(x, y, self.width - x, 11 * s, INK);
     }
 
+    fn clear_to_eos(&mut self) {
+        self.clear_to_eol();
+        let next_y = self.top + 11 * (self.row + 1) * self.scale;
+        if next_y < self.height {
+            rect(0, next_y, self.width, self.height - next_y, INK);
+        }
+    }
+
     fn put(&mut self, ch: char) {
         // Delay wrapping until another glyph arrives, so a full line plus
         // newline advances just once.
@@ -140,11 +148,11 @@ impl Tty {
         let p1 = if count > 1 { params[1] as u32 } else { 0 };
         let step = p0.max(1);
         match cmd {
-            'J' => {
-                if p0 == 2 || p0 == 0 {
-                    self.clear_screen();
-                }
-            }
+            'J' => match p0 {
+                0 => self.clear_to_eos(),
+                2 => self.clear_screen(),
+                _ => (),
+            },
             'K' => {
                 if p0 == 0 {
                     self.clear_to_eol();
@@ -159,7 +167,10 @@ impl Tty {
             'A' => self.row = self.row.saturating_sub(step),
             'B' => self.row = (self.row + step).min(self.rows.saturating_sub(1)),
             'C' => self.col = (self.col + step).min(self.cols.saturating_sub(1)),
-            'D' => self.col = self.col.saturating_sub(step),
+            'D' => {
+                let col = self.col.min(self.cols.saturating_sub(1));
+                self.col = col.saturating_sub(step);
+            }
             _ => (),
         }
     }

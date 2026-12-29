@@ -84,7 +84,8 @@ struct Input {
     tail: usize,
     lshift: bool,
     rshift: bool,
-    ctrl: bool,
+    lctrl: bool,
+    rctrl: bool,
     caps: bool,
     e0: bool,
 }
@@ -123,7 +124,11 @@ impl Input {
                 return;
             }
             0x1d => {
-                self.ctrl = !released;
+                if extended {
+                    self.rctrl = !released;
+                } else {
+                    self.lctrl = !released;
+                }
                 return;
             }
             0x3a if !extended && !released => {
@@ -174,7 +179,7 @@ impl Input {
         } else {
             base
         };
-        if self.ctrl && base.is_ascii_lowercase() {
+        if (self.lctrl || self.rctrl) && base.is_ascii_lowercase() {
             self.push(base - b'a' + 1);
             return;
         }
@@ -188,7 +193,8 @@ static INPUT: IrqCell<Input> = IrqCell::new(Input {
     tail: 0,
     lshift: false,
     rshift: false,
-    ctrl: false,
+    lctrl: false,
+    rctrl: false,
     caps: false,
     e0: false,
 });
