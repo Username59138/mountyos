@@ -149,6 +149,7 @@ rc = /apps/echo("--exit", "7", output="exit-code")
 ```
 
 Run `make run` to boot into `/apps/sh` (type directly in the QEMU window or host terminal).
+See [docs/SHELL.md](docs/SHELL.md) for the full language syntax, built-in commands and keybindings.
 Run `make tty` to build the standalone diagnostic `build/tty.iso` serial echo image.
 
 ### Kernel panic
@@ -186,6 +187,7 @@ chooses which resources each process sees.
 
 - [Kernel and ABI](docs/KERNEL.md) covers the system calls, mount modes and revocation.
 - [Userspace](docs/USERSPACE.md) describes services, user profiles and the Mount Package Manager.
+- [Shell](docs/SHELL.md) documents `/apps/sh` syntax, built-ins, `libmpm` calls and line-editor shortcuts.
 - [Shared ABI](abi/src/lib.rs) defines mount modes and the draft syscall interface.
 
 The boot path starts in [assembly](kernel/arch/x86_64/entry.S), enters

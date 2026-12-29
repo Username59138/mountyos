@@ -2,7 +2,7 @@
 
 **Status** · Draft distribution specification. The commands and configuration examples describe intended behavior. Formats marked as proposals may change.
 
-**Related document** · [Mounty Kernel architecture and ABI](KERNEL.md)
+**Related documents** · [Mounty Kernel architecture and ABI](KERNEL.md) · [MountyOS Shell (`/apps/sh`)](SHELL.md)
 
 MountyOS builds each process's environment from the VFS subtrees available to it. For example, a browser receives its program files at `/self/base` and one profile at `/self/data`. Userspace selects the profile, connects services and applies privacy rules.
 
