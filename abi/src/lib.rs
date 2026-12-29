@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Shared ABI values. The first boot milestone implements no syscalls yet.
+//! Shared MountyOS ABI values.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -11,3 +11,5 @@ pub enum MountMode {
     Write = 1,
     Ram = 2,
 }
+
+pub mod syscall;

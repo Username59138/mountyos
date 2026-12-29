@@ -87,6 +87,9 @@ def main():
             "[ok] Namespaces: delegation, CoW and revocation verified",
             "[ok] /ns: new, clone, ctl and handle lifetime verified",
             "[ok] VFS test allocations released",
+            "[ok] ELF64: separate address spaces and private stacks verified",
+            "[ok] Ring 3: SYSCALL stat, exit, EFAULT and ENOSYS verified",
+            "[ok] User faults: privilege, supervisor, RX, NX, guard and timeout verified",
         ])
     if args.panic:
         markers.extend(["MOUNTY_PANIC: panicked at kernel/src/main.rs:", "intentional boot test"])

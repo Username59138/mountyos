@@ -5,7 +5,9 @@ A small, Plan 9-inspired operating system built around namespaces and capabiliti
 **0.0.1 · Kernel bring-up** — Limine loads a freestanding x86-64 kernel.
 It manages physical and virtual memory and preempts kernel threads on one CPU.
 The in-memory VFS supports mount namespaces, delegation and copy-on-write.
-User processes, system calls and userspace services are still design work.
+The kernel loads a static ELF64 test program into Ring 3 and handles
+`stat` and `exit` through the x86-64 `syscall` instruction. Process creation,
+user scheduling and services are still design work.
 
 ![MountyOS 0.0.1 booting in QEMU](docs/boot.png)
 
@@ -25,11 +27,16 @@ User processes, system calls and userspace services are still design work.
 - The VFS exercises directory listings, file handles, read-only mounts,
   RAM overlays and revocation. After checking that all temporary allocations
   have been freed, the kernel creates the bootstrap namespace with `/ns` mounted.
+- A [Rust test program](tests/ring3.rs) runs in separate user address spaces
+  with different namespaces. It checks initialized data, zeroed BSS and
+  system call results. Separate runs verify that privilege and page faults
+  stop the user image and that a spinning image reaches its timer limit.
+  The kernel checks for leaked frames and heap allocations afterward.
 
 Two test threads each wait for the other to start without yielding. The kernel
 checks their stack contents and verifies that all stack frames were reclaimed
 before printing `MOUNTY_BOOT_OK`. The current target needs four-level paging,
-NX and a PC-compatible PIC and PIT. Only the bootstrap processor runs.
+NX, SYSCALL and a PC-compatible PIC and PIT. Only the bootstrap processor runs.
 
 ## Build and run
 
@@ -97,6 +104,20 @@ provides `ctl`, `mounts` and `status`. Closing the last control handle removes
 the ID. A clone receives its own child list. A new empty namespace has no
 control interface unless the creator explicitly mounts one.
 
+## Ring 3 and the draft ABI
+
+The build compiles a separate freestanding ELF with the pinned Rust compiler.
+The boot harness places it in a temporary RAM filesystem and loads it through
+the [ELF parser](kernel/src/elf.rs). Each image has its own lower-half page
+tables and a guarded, non-executable 64 KiB stack. Kernel pages stay
+supervisor-only. The runner executes one user image at a time on the bootstrap
+CPU. It returns to the kernel after exit, a fault or 20 timer ticks.
+
+The [syscall ABI](abi/src/syscall.rs) assigns provisional call numbers.
+`stat` consults the running image's namespace. `exit` returns the status to
+the boot harness. All other calls return `-ENOSYS`. There is no user process
+table, `spawn`, dynamic linker or shell yet.
+
 ## Early TTY
 
 Kernel code can use `print!` and `println!` with Rust formatting. They write to
@@ -134,7 +155,8 @@ a 30-second boot deadline. Adjust the OVMF path for your distribution.
 Run `make test-vfs` for the host-only filesystem tests. They cover all nine
 mount mode combinations, nested mounts, whiteouts, stale handles, revocation
 and the per-namespace `/ns` interface.
-`make test` also runs the text renderer tests. QEMU checks normal and
+Run `make test-elf` to check malformed images, segment bounds, entry points
+and page permissions. `make test` runs both suites and the text renderer tests. QEMU checks normal and
 panic boots with and without VGA, plus a serial input round trip. The panic
 test builds a separate `build/panic.iso`. The exception tests trigger a CPU
 divide error in `build/divide.iso` and [read a freshly unmapped page](docs/fault.png) in
@@ -148,7 +170,7 @@ chooses which resources each process sees.
 
 - [Kernel and ABI](docs/KERNEL.md) covers the proposed system calls, mount modes and revocation.
 - [Userspace](docs/USERSPACE.md) describes services, user profiles and the Mount Package Manager.
-- [Shared ABI](abi/src/lib.rs) contains the initial mount mode values.
+- [Shared ABI](abi/src/lib.rs) defines mount modes and the draft syscall interface.
 
 The boot path starts in [assembly](kernel/arch/x86_64/entry.S), enters
 [Rust](kernel/src/main.rs) and uses a small [C HAL](kernel/arch/x86_64/hal.c)

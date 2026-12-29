@@ -23,16 +23,18 @@ _Static_assert(sizeof(struct gate) == 16, "IDT gate layout");
 
 extern void load_segments(const struct descriptor *gdtr);
 extern const uintptr_t vector_table[256];
-extern uint8_t boot_stack_top[];
+extern uint8_t user_entry_top[];
+extern void syscall_entry(void);
 static struct task_state tss;
-static uint64_t gdt[5] __attribute__((aligned(16))) = {
-    0, 0x00af9a000000ffffULL, 0x00cf92000000ffffULL, 0, 0
+static uint64_t gdt[7] __attribute__((aligned(16))) = {
+    0, 0x00af9a000000ffffULL, 0x00cf92000000ffffULL, 0, 0,
+    0x00cff2000000ffffULL, 0x00affa000000ffffULL // CPL3 data 0x2b, code 0x33
 };
 static struct gate idt[256] __attribute__((aligned(16)));
 static uint8_t emergency[3][16384] __attribute__((aligned(16)));
 
 void tables_init(void) {
-    tss.rsp[0] = (uintptr_t)boot_stack_top;
+    tss.rsp[0] = (uintptr_t)user_entry_top;
     tss.iomap = sizeof tss;
     for (unsigned i = 0; i < 3; ++i)
         tss.ist[i] = (uintptr_t)emergency[i] + sizeof emergency[i];
@@ -111,4 +113,22 @@ void activate_root(uintptr_t root) {
 }
 void invalidate_page(uintptr_t address) {
     __asm__ volatile ("invlpg (%0)" : : "r"(address) : "memory");
+}
+
+static void write_msr(uint32_t reg, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(reg), "a"((uint32_t)value),
+                      "d"((uint32_t)(value >> 32)) : "memory");
+}
+
+bool syscall_init(void) {
+    uint32_t a, b, c, d;
+    if (!__get_cpuid(0x80000001, &a, &b, &c, &d) || !(d & (1u << 11)))
+        return false;
+    // SYSCALL loads CS=8 and SS=16. Always return via the checked IRET frame.
+    write_msr(0xc0000081, (0x20ULL << 48) | (8ULL << 32));
+    write_msr(0xc0000082, (uintptr_t)syscall_entry);
+    write_msr(0xc0000084, 0xffffffffu); // clear IF, TF, DF, AC and NT on entry
+    __asm__ volatile ("rdmsr" : "=a"(a), "=d"(d) : "c"(0xc0000080u));
+    write_msr(0xc0000080, ((uint64_t)d << 32) | a | 1); // EFER.SCE
+    return true;
 }

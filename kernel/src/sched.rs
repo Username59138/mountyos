@@ -57,11 +57,15 @@ extern "C" fn trampoline() -> ! {
     unsafe { hal::thread_exit() }
 }
 
+pub fn tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
 // Called on the interrupted thread's stack, IF=0. The stub switches RSP
 // only after this function returns. Never reclaim the current stack here.
 pub fn switch(frame: *mut Frame, exit: bool) -> *mut Frame {
     if !exit {
-        TICKS.fetch_add(1, Ordering::Relaxed);
+        tick();
     }
     SCHED.with(|s| {
         let current = s.current;

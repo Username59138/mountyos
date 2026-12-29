@@ -3,6 +3,7 @@ mod frames;
 mod heap;
 mod paging;
 pub(crate) use heap::used_bytes;
+pub(crate) use paging::user::UserSpace;
 
 use crate::{console, sync::IrqCell};
 use frames::Frames;

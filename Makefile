@@ -45,7 +45,7 @@ image: kernel
 run: image
 	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
 
-test: image test-vfs
+test: image test-vfs test-elf
 	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
@@ -81,3 +81,9 @@ test-vfs:
 	rustc --edition 2021 --crate-name mounty_abi --crate-type rlib abi/src/lib.rs -o build/libmounty_abi.rlib
 	rustc --edition 2021 --test tests/vfs.rs --extern mounty_abi=build/libmounty_abi.rlib -o build/vfs-tests
 	build/vfs-tests
+
+.PHONY: test-elf
+test-elf:
+	mkdir -p build
+	rustc --edition 2021 --test tests/elf.rs -o build/elf-tests
+	build/elf-tests

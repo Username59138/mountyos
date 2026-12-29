@@ -8,12 +8,15 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod display;
+mod elf;
 mod font;
 mod hal;
 mod interrupts;
 mod mm;
 mod sched;
 mod sync;
+mod syscall;
+mod user;
 mod vfs;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,7 +51,8 @@ pub extern "C" fn kernel_main() -> ! {
     }
     mm::init();
     sched::init();
-    let _bootstrap_ns = vfs::init();
+    let bootstrap_ns = vfs::init();
+    user::init(&bootstrap_ns);
     println!();
     if cfg!(feature = "panic-test") {
         panic!("intentional boot test");

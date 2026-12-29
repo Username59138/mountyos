@@ -4,7 +4,7 @@
 
 **Related document** · [MountyOS userspace](USERSPACE.md)
 
-**Implemented in 0.0.1** · On x86-64, the kernel sets up the GDT, TSS and IDT, handles exceptions and reads the Limine memory map. The [memory manager](../kernel/src/mm/) allocates 4 KiB physical pages, manages kernel mappings and reserves 1 MiB for the heap. The [scheduler](../kernel/src/sched.rs) uses the PIT to switch between up to eight kernel threads on a single CPU. All threads share one address space. The [VFS](../kernel/src/vfs/) runs in memory and supports namespaces. User processes and system calls are still at the design stage.
+**Implemented in 0.0.1** · On x86-64, the kernel sets up the GDT, TSS and IDT, handles exceptions and reads the Limine memory map. The [memory manager](../kernel/src/mm/) allocates 4 KiB physical pages, manages kernel mappings and reserves 1 MiB for the heap. The [scheduler](../kernel/src/sched.rs) uses the PIT to switch between up to eight kernel threads on a single CPU. Kernel threads share one address space. The [VFS](../kernel/src/vfs/) runs in memory and supports namespaces. The kernel can load a static ELF64 image into a private address space, enter Ring 3 and handle `stat` and `exit`. User process management remains at the design stage.
 
 Mounty Kernel provides memory, CPU time and access to resources through the virtual filesystem (VFS). It checks where a process obtained access and which operations the grant permits. The distribution decides who can see a home directory and which profile a browser receives.
 
@@ -146,6 +146,26 @@ The draft ABI has 11 system calls. Namespace management uses file operations on 
 | 9 | `mmap(fd, len, flags) → ptr` | Allocate anonymous memory or map a file or service buffer |
 | 10 | `munmap(ptr, len)` | Remove a memory mapping |
 | 11 | `serve(path) → srv_fd` | Register a handler for a virtual subtree |
+
+### Implemented x86-64 interface in 0.0.1
+
+The [ABI module](../abi/src/syscall.rs) assigns provisional numbers matching the table above. A user program places the call number in `RAX` and up to six arguments in `RDI`, `RSI`, `RDX`, `R10`, `R8` and `R9`. The `syscall` instruction clobbers `RCX` and `R11`. A returning call places a signed result in `RAX`. Failures use negative error numbers.
+
+| Call | Current behavior |
+| --- | --- |
+| `stat` (5) | Takes a user pointer to a UTF-8 path, its byte length without a terminator, and a user output pointer. Returns zero on success |
+| `exit` (8) | Returns the low 32 bits of the first argument as a signed exit status to the synchronous runner |
+| Other numbers | Return `-ENOSYS` |
+
+The `stat` result is 16 bytes. It contains a little-endian 64-bit size, a one-byte kind (1 for a file, 2 for a directory), a one-byte mount mode and six zero bytes. The kernel checks every page of the user buffer before copying. The path length must be between 1 and 1,024 bytes. Invalid memory returns `-EFAULT`. A path absent from the image's namespace returns `-ENOENT`.
+
+### User images in 0.0.1
+
+The [runner](../kernel/src/user.rs) reads the executable through the source namespace and takes a separate namespace for system calls. The [loader](../kernel/src/elf.rs) accepts static, little-endian x86-64 ELF64 executables with up to 64 program headers, 256 KiB of file data and 4,096 loadable pages. It rejects dynamic linking, interpreters, TLS, executable stacks, writable executable segments and segments sharing a page. The entry must point into file-backed executable bytes.
+
+Each image owns its lower-half page tables. Upper-half kernel mappings remain supervisor-only. The loader zeroes uninitialized data and places a 64 KiB non-executable stack above an unmapped guard page. The test entry follows the System V function-entry stack alignment and receives a test selector in `RDI`.
+
+On the bootstrap CPU, user exceptions and IRQs use the TSS entry stack. The syscall stub switches to that stack before saving registers. Both paths restore the kernel page table before returning to Rust. The runner validates return addresses and selectors, sanitizes flags and resumes with `iretq`. This integer-only runner disables FPU and SIMD access during user execution. It runs one image at a time with a 20-tick budget. Ordinary user faults end that run. Dropping the image reclaims private frames and page tables.
 
 ### Process launch and control
 

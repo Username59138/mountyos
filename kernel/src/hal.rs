@@ -68,6 +68,8 @@ pub fn read_byte() -> Option<u8> {
 
 extern "C" {
     pub fn tables_init();
+    pub fn syscall_init() -> bool;
+    pub fn user_enter(root: usize, frame: *mut crate::interrupts::Frame);
     pub fn irq_save() -> u64;
     fn irq_restore(flags: u64);
     pub fn wait_interrupt();

@@ -7,6 +7,31 @@ fn main() {
     assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none");
     let arch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("arch/x86_64");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for file in [
+        "../tests/ring3.rs",
+        "../tests/ring3.ld",
+        "../abi/src/syscall.rs",
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    let status = Command::new(env::var_os("RUSTC").unwrap())
+        .args([
+            "../tests/ring3.rs",
+            "--edition=2021",
+            "--target=x86_64-unknown-none",
+            "-Cpanic=abort",
+            "-Copt-level=s",
+            "-Crelocation-model=static",
+            "-Ccode-model=small",
+            "-Clink-arg=--no-pie",
+            "-Clink-arg=-T../tests/ring3.ld",
+            "-Clink-arg=-zmax-page-size=4096",
+            "-o",
+        ])
+        .arg(out.join("ring3.elf"))
+        .status()
+        .expect("could not compile the Ring 3 test image");
+    assert!(status.success(), "failed to link the Ring 3 test image");
     println!("cargo:rerun-if-changed=arch/x86_64");
     println!("cargo:rerun-if-changed=../build/limine/limine.h");
     println!("cargo:rerun-if-env-changed=CC");

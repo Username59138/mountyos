@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Four-level paging. Preserve Limine's high half, but only edit our own
-//! initially empty PML4 slot. All new mappings are supervisor RW, NX, 4 KiB.
+//! Four-level paging with a private kernel slot and per-image lower halves.
+pub(crate) mod user;
 use super::{frames::Frames, PAGE};
 use crate::hal;
 use core::ptr;
 
 const PRESENT: usize = 1;
 const WRITE: usize = 2;
+const USER: usize = 4;
 const NX: usize = 1 << 63;
 const PHYS: usize = 0x000f_ffff_ffff_f000;
 const SLOT: usize = 1 << 39;
@@ -40,15 +41,14 @@ impl Space {
         Self { root, base, frames }
     }
 
-    // Only the private slot is reachable via these operations, so child
-    // entries are always ordinary page tables, never huge pages.
+    // The kernel slot and private user trees use only 4 KiB pages.
     fn entry(&self, table: usize, address: usize, level: usize) -> *mut usize {
-        assert!(address.wrapping_sub(self.base) < SLOT);
         let index = (address >> (12 + 9 * level)) & 511;
         (self.frames.offset + table + index * 8) as *mut usize
     }
 
     pub fn translate(&self, address: usize) -> Option<usize> {
+        assert!(address.wrapping_sub(self.base) < SLOT);
         let mut table = self.root;
         for level in (0..4).rev() {
             // SAFETY: only the root or a present child is walked.
@@ -62,32 +62,44 @@ impl Space {
     }
 
     pub fn map(&mut self, address: usize) -> bool {
-        assert_eq!(address % PAGE, 0);
-        let mut table = self.root;
-        for level in (0..4).rev() {
-            let entry = self.entry(table, address, level);
-            // SAFETY: private slot. Local interrupts are masked throughout edits.
-            let e = unsafe { entry.read_volatile() };
-            if e & PRESENT != 0 {
-                if level == 0 {
-                    return false;
-                }
-                table = e & PHYS;
-                continue;
-            }
-            // Need exactly one frame for every remaining level and the leaf.
-            if self.frames.count <= level {
-                return false;
-            }
-            table = self.frames.take().expect("free frame count mismatch");
-            unsafe { entry.write_volatile(table | PRESENT | WRITE | NX) };
+        assert!(address.wrapping_sub(self.base) < SLOT);
+        if self.allocate(self.root, address, WRITE | NX).is_none() {
+            return false;
         }
         unsafe { hal::invalidate_page(address) };
         true
     }
 
+    // Only the private kernel slot and fresh user trees are edited. A
+    // user subtree needs U/S at every level, with W/X enforced at leaves.
+    fn allocate(&mut self, root: usize, address: usize, flags: usize) -> Option<usize> {
+        assert_eq!(address % PAGE, 0);
+        let user = flags & USER;
+        let mut table = root;
+        for level in (0..4).rev() {
+            let entry = self.entry(table, address, level);
+            // SAFETY: VM is held, no huge mappings in these subtrees.
+            let e = unsafe { entry.read_volatile() };
+            if e & PRESENT != 0 {
+                if level == 0 || e & USER != user {
+                    return None;
+                }
+                table = e & PHYS;
+                continue;
+            }
+            if self.frames.count <= level {
+                return None;
+            }
+            table = self.frames.take().expect("free frame count mismatch");
+            let attrs = if level == 0 { flags } else { WRITE | user };
+            unsafe { entry.write_volatile(table | PRESENT | attrs) };
+        }
+        Some(table)
+    }
+
     /// SAFETY: no pointer to the unmapped page may be used afterwards.
     pub unsafe fn unmap(&mut self, address: usize) -> bool {
+        assert!(address.wrapping_sub(self.base) < SLOT);
         assert_eq!(address % PAGE, 0);
         let mut path = [ptr::null_mut(); 4];
         let mut table = self.root;

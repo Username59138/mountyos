@@ -15,23 +15,38 @@ pub struct Frame {
     r9: u64,
     r8: u64,
     rbp: u64,
-    rdi: u64,
-    rsi: u64,
-    rdx: u64,
+    pub(crate) rdi: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdx: u64,
     rcx: u64,
     rbx: u64,
-    rax: u64,
-    vector: u64,
-    error: u64,
-    rip: u64,
-    cs: u64,
-    flags: u64,
-    rsp: u64,
-    ss: u64,
+    pub(crate) rax: u64,
+    pub(crate) vector: u64,
+    pub(crate) error: u64,
+    pub(crate) rip: u64,
+    pub(crate) cs: u64,
+    pub(crate) flags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) ss: u64,
 }
 const _: () = assert!(size_of::<Frame>() == 22 * 8);
 
+const _: () = assert!(core::mem::offset_of!(Frame, cs) == 144);
+const _: () = assert!(core::mem::offset_of!(Frame, vector) == 120);
+
 impl Frame {
+    pub fn user(entry: usize, stack: usize, arg: u64) -> Self {
+        Self {
+            rip: entry as u64,
+            rsp: stack as u64,
+            rdi: arg,
+            cs: 0x33,
+            ss: 0x2b,
+            flags: 0x202,
+            ..Self::default()
+        }
+    }
+
     /// SAFETY: top is the end of a new, mapped, 16-byte aligned stack.
     pub unsafe fn start(top: usize, entry: extern "C" fn() -> !) -> usize {
         let sp = top - 8; // SysV alignment at function entry.
