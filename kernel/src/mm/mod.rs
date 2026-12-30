@@ -61,10 +61,7 @@ pub fn init() {
 }
 
 fn with_space<R>(f: impl FnOnce(&mut Space) -> R) -> R {
-    VM.with(|vm| {
-        crate::smp::sync_local_tlb();
-        f(vm.as_mut().expect("memory not initialized"))
-    })
+    VM.with(|vm| f(vm.as_mut().expect("memory not initialized")))
 }
 
 pub fn free_frames() -> usize {

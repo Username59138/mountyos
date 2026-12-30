@@ -209,9 +209,11 @@ impl Tasks {
                     quantum,
                     ticks,
                     limit,
+                    preempt_epoch,
                 } => {
-                    let outcome =
-                        hal::without_irqs(|| run_user_burst(root, frame, quantum, ticks, limit));
+                    let outcome = hal::without_irqs(|| {
+                        run_user_burst(root, frame, quantum, ticks, limit, preempt_epoch)
+                    });
                     complete_task(cpu, outcome);
                 }
                 Pick::Idle(epoch) => idle_wait(epoch),
@@ -252,6 +254,7 @@ unsafe impl Send for RunSlot {}
 
 static RUN_LOCK: IrqCell<RunSlot> = IrqCell::new(RunSlot(None));
 static WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PREEMPT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static IDLE_CPUS: AtomicU32 = AtomicU32::new(0);
 
 enum Pick {
@@ -261,6 +264,7 @@ enum Pick {
         quantum: u8,
         ticks: u64,
         limit: Option<u64>,
+        preempt_epoch: u64,
     },
     Idle(u64),
     Done(u64),
@@ -273,6 +277,9 @@ enum TrapOutcome {
 }
 
 fn notify_workers(force_ipi: bool) {
+    if force_ipi {
+        PREEMPT_EPOCH.fetch_add(1, Ordering::Release);
+    }
     WAKE_EPOCH.fetch_add(1, Ordering::Release);
     if smp::online_cpus() > 1 && (force_ipi || IDLE_CPUS.load(Ordering::Acquire) > 0) {
         apic::broadcast_ipi(apic::VEC_IPI_WAKE);
@@ -331,6 +338,7 @@ fn pick_task(cpu: usize) -> Pick {
             let root = task.program.memory.root();
             let ticks = task.ticks;
             let limit = run.limit;
+            let preempt_epoch = PREEMPT_EPOCH.load(Ordering::Acquire);
             run.in_flight[cpu] = Some(task);
             run.active += 1;
             return Pick::Run {
@@ -339,6 +347,7 @@ fn pick_task(cpu: usize) -> Pick {
                 quantum,
                 ticks,
                 limit,
+                preempt_epoch,
             };
         }
         let epoch = WAKE_EPOCH.load(Ordering::Acquire);
@@ -360,6 +369,7 @@ fn run_user_burst(
     mut quantum: u8,
     mut ticks: u64,
     limit: Option<u64>,
+    preempt_epoch: u64,
 ) -> TrapOutcome {
     loop {
         frame.flags = (frame.flags & 0xcd5) | 0x202;
@@ -401,7 +411,9 @@ fn run_user_burst(
             }
             apic::VEC_IPI_WAKE => {
                 apic::on_wake_ipi();
-                return TrapOutcome::Preempted { frame, ticks };
+                if PREEMPT_EPOCH.load(Ordering::Acquire) != preempt_epoch {
+                    return TrapOutcome::Preempted { frame, ticks };
+                }
             }
             apic::VEC_IPI_TLB => apic::on_tlb_ipi(),
             apic::VEC_SPURIOUS => (),
@@ -448,6 +460,7 @@ fn complete_task(cpu: usize, outcome: TrapOutcome) {
                 task.program.frame = frame;
                 task.ticks = ticks;
                 let call = frame.rax;
+                let arg0 = frame.rdi;
                 let removing = call == abi::Call::Remove as u64;
                 let result = syscall::dispatch(&mut task, &mut run.tasks).unwrap_or_else(|e| e);
                 task.program.frame.rax = result as u64;
@@ -459,7 +472,12 @@ fn complete_task(cpu: usize, outcome: TrapOutcome) {
                     let blocked = task.files.waiting();
                     task.program.memory.revalidate();
                     run.tasks.ready.push_back(task);
-                    if removing {
+                    let revoking = result == 0
+                        && (removing
+                            || call == abi::Call::Unmount as u64
+                            || call == abi::Call::Restrict as u64
+                            || (call == abi::Call::Close as u64 && arg0 < abi::FD_BASE));
+                    if revoking {
                         wake = true;
                         force_ipi = true;
                     } else if blocked
@@ -478,12 +496,16 @@ fn complete_task(cpu: usize, outcome: TrapOutcome) {
     }
 }
 
+pub fn notify_input() {
+    notify_workers(false);
+}
+
 fn idle_wait(seen_epoch: u64) {
     IDLE_CPUS.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: mask IRQs across epoch and console checks so an IPI or input
-    // IRQ cannot race with `sti; hlt`.
+    // SAFETY: mask IRQs across epoch check so an IPI or input IRQ cannot
+    // race with `sti; hlt`.
     let flags = unsafe { hal::irq_save() };
-    if WAKE_EPOCH.load(Ordering::Acquire) != seen_epoch || console::has_input() {
+    if WAKE_EPOCH.load(Ordering::Acquire) != seen_epoch {
         unsafe { hal::irq_restore(flags) };
     } else {
         unsafe { hal::wait_interrupt() };
@@ -501,9 +523,11 @@ pub fn ap_worker_loop() -> ! {
                 quantum,
                 ticks,
                 limit,
+                preempt_epoch,
             } => {
-                let outcome =
-                    hal::without_irqs(|| run_user_burst(root, frame, quantum, ticks, limit));
+                let outcome = hal::without_irqs(|| {
+                    run_user_burst(root, frame, quantum, ticks, limit, preempt_epoch)
+                });
                 complete_task(cpu, outcome);
             }
             Pick::Idle(epoch) | Pick::Done(epoch) => idle_wait(epoch),

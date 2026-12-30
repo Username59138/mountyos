@@ -4,7 +4,7 @@ use crate::{display::Tty, hal, hal::Serial, sync::IrqCell};
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 macro_rules! print {
     ($($arg:tt)*) => { $crate::console::print(format_args!($($arg)*)) };
@@ -62,16 +62,27 @@ impl Write for Output {
 }
 
 static PRINT_LOCK: AtomicBool = AtomicBool::new(false);
+static PANIC_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
 
 fn with_print_lock(f: impl FnOnce()) {
     hal::without_irqs(|| {
+        if PANIC_CPU.load(Ordering::Acquire) != u32::MAX {
+            hal::halt();
+        }
         while PRINT_LOCK
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             while PRINT_LOCK.load(Ordering::Relaxed) {
+                if PANIC_CPU.load(Ordering::Acquire) != u32::MAX {
+                    hal::halt();
+                }
                 core::hint::spin_loop();
             }
+        }
+        if PANIC_CPU.load(Ordering::Acquire) != u32::MAX {
+            PRINT_LOCK.store(false, Ordering::Release);
+            hal::halt();
         }
         f();
         PRINT_LOCK.store(false, Ordering::Release);
@@ -237,11 +248,6 @@ pub fn poll_input() {
     poll_keyboard();
 }
 
-pub fn has_input() -> bool {
-    poll_input();
-    INPUT.with(|q| q.head != q.tail)
-}
-
 pub fn read_input(out: &mut [u8]) -> usize {
     poll_input();
     INPUT.with(|q| {
@@ -256,7 +262,7 @@ pub fn read_input(out: &mut [u8]) -> usize {
 }
 
 pub fn ok() {
-    hal::without_irqs(|| {
+    with_print_lock(|| {
         let _ = Serial.write_str("[ok] ");
         with_tty(|slot| {
             if let Some(tty) = slot {
@@ -269,9 +275,13 @@ pub fn ok() {
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     // SAFETY: the fatal path never resumes or schedules another thread.
     unsafe { hal::irq_save() };
-    static PANICKING: AtomicBool = AtomicBool::new(false);
-    if PANICKING.swap(true, Ordering::Relaxed) {
-        let _ = Serial.write_str("MOUNTY_DOUBLE_PANIC\n");
+    let me = hal::cpu_id();
+    if let Err(owner) =
+        PANIC_CPU.compare_exchange(u32::MAX, me, Ordering::AcqRel, Ordering::Acquire)
+    {
+        if owner == me {
+            let _ = Serial.write_str("MOUNTY_DOUBLE_PANIC\n");
+        }
         hal::halt();
     }
     // Avoid the normal console and any lock held at the fault site.

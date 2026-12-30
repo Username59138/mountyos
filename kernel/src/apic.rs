@@ -137,9 +137,12 @@ pub fn on_wake_ipi() {
 }
 
 pub fn on_tlb_ipi() {
+    // Capture generation BEFORE flushing so a concurrent shootdown that bumps
+    // TLB_GEN after our flush is never mistakenly marked as acknowledged.
+    let gen = crate::smp::tlb_gen();
     // SAFETY: reloads CR3 to flush non-global TLB entries on this CPU.
     unsafe { hal::flush_tlb_all() };
-    crate::smp::ack_tlb_ipi();
+    crate::smp::ack_tlb_ipi(gen);
     TLB_IPIS.fetch_add(1, Ordering::Relaxed);
     eoi();
 }

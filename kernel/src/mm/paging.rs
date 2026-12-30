@@ -203,10 +203,11 @@ impl Space {
         let size = pages.checked_mul(PAGE)?;
         let mask = align.max(PAGE) - 1;
         let mut addr = self.heap_hint;
+        let heap_limit = (self.base + MMIO_OFFSET).min(self.stack_floor);
         loop {
             addr = addr.checked_add(mask)? & !mask;
             let end = addr.checked_add(size)?;
-            if end > self.stack_floor {
+            if end > heap_limit {
                 return None;
             }
             if let Some(busy) = (addr..end)

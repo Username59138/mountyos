@@ -214,14 +214,24 @@ impl Buffer {
     }
     pub fn read(&self, pos: usize, out: &mut [u8]) {
         self.chunks(pos, out.len(), |src, i, n| {
-            // SAFETY: user execution is suspended and out is a kernel slice.
-            unsafe { ptr::copy_nonoverlapping(src as *const u8, out.as_mut_ptr().add(i), n) }
+            // SAFETY: volatile byte reads remain sound even if another CPU maps
+            // and mutates the shared backing frame in Ring 3 concurrently.
+            for k in 0..n {
+                unsafe {
+                    out[i + k] = ptr::read_volatile((src + k) as *const u8);
+                }
+            }
         })
     }
     pub fn write(&self, pos: usize, bytes: &[u8]) {
         self.chunks(pos, bytes.len(), |dst, i, n| {
-            // SAFETY: kernel bytes cannot overlap the dedicated buffer frames.
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr().add(i), dst as *mut u8, n) }
+            // SAFETY: volatile byte writes remain sound even if another CPU
+            // maps and reads the shared backing frame in Ring 3 concurrently.
+            for k in 0..n {
+                unsafe {
+                    ptr::write_volatile((dst + k) as *mut u8, bytes[i + k]);
+                }
+            }
         })
     }
 }

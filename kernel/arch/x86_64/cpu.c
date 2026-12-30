@@ -236,10 +236,14 @@ void smp_configure_ap(
 void ap_trampoline(struct limine_smp_info *info) {
     uint32_t id = (uint32_t)info->extra_argument;
     uint32_t lapic_id = info->lapic_id;
-    /* Must enable EFER.NXE and CR0.WP BEFORE loading our NX kernel page tables. */
-    (void)paging_prepare();
+    if (id == 0 || id >= MAX_CPUS || !paging_prepare()) {
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
+    /* EFER.NXE and CR0.WP are enabled before loading our NX kernel page tables. */
     activate_root(smp_kernel_cr3);
     cpu_init_tables(id, lapic_id, ap_entry_top[id], ap_ist_top[id], ap_ist_top[id], ap_ist_top[id]);
-    (void)syscall_init();
+    if (!syscall_init()) {
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
     jump_with_stack(ap_run_top[id], id, ap_rust_main);
 }

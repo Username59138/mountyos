@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Multi-core bring-up (Limine SMP), cross-CPU TLB shootdown generation tracking,
 //! and AP idle/worker handoff.
-use crate::{apic, console, hal, mm};
+use crate::{apic, console, hal, mm, sched};
 use alloc::alloc::{alloc_zeroed, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -24,13 +24,17 @@ pub fn online_cpus() -> u32 {
     ONLINE_CPUS.load(Ordering::Acquire)
 }
 
+pub fn tlb_gen() -> u64 {
+    TLB_GEN.load(Ordering::Acquire)
+}
+
 /// Broadcast a non-blocking TLB shootdown generation bump to all other online CPUs.
 /// Safe to call with interrupts masked (never waits synchronously for another CPU).
 pub fn shootdown_tlb() -> u64 {
     let gen = TLB_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let me = hal::cpu_id() as usize;
     if me < MAX_CPUS {
-        CPU_TLB_GEN[me].store(gen, Ordering::Release);
+        CPU_TLB_GEN[me].fetch_max(gen, Ordering::Release);
     }
     if online_cpus() > 1 {
         apic::broadcast_ipi(apic::VEC_IPI_TLB);
@@ -45,16 +49,15 @@ pub fn sync_local_tlb() {
     if me < MAX_CPUS && CPU_TLB_GEN[me].load(Ordering::Acquire) < gen {
         // SAFETY: reloads CR3 to flush stale non-global TLB entries on this CPU.
         unsafe { hal::flush_tlb_all() };
-        CPU_TLB_GEN[me].store(gen, Ordering::Release);
+        CPU_TLB_GEN[me].fetch_max(gen, Ordering::Release);
     }
 }
 
-/// Called from `apic::on_tlb_ipi` on any CPU receiving `VEC_IPI_TLB`.
-pub fn ack_tlb_ipi() {
-    let gen = TLB_GEN.load(Ordering::Acquire);
+/// Called from `apic::on_tlb_ipi` on any CPU after flushing for `gen`.
+pub fn ack_tlb_ipi(gen: u64) {
     let me = hal::cpu_id() as usize;
     if me < MAX_CPUS {
-        CPU_TLB_GEN[me].store(gen, Ordering::Release);
+        CPU_TLB_GEN[me].fetch_max(gen, Ordering::Release);
     }
 }
 
@@ -82,8 +85,13 @@ pub extern "C" fn ap_rust_main(cpu_id: u32) -> ! {
     ONLINE_CPUS.fetch_add(1, Ordering::Release);
     run_parallel_probe(cpu_id);
     // Keep interrupts enabled so BSP's TLB shootdown verification IPI arrives immediately.
-    while !AP_RELEASE.load(Ordering::Acquire) {
-        // SAFETY: IDT, per-CPU GDT/TSS/GS and LAPIC are live on this AP.
+    loop {
+        // SAFETY: mask IRQs across AP_RELEASE check so VEC_IPI_WAKE cannot race with `sti; hlt`.
+        let flags = unsafe { hal::irq_save() };
+        if AP_RELEASE.load(Ordering::Acquire) {
+            unsafe { hal::irq_restore(flags) };
+            break;
+        }
         unsafe { hal::wait_interrupt() };
     }
     crate::user::ap_worker_loop()
@@ -96,7 +104,7 @@ pub fn init() {
         return;
     }
     // SAFETY: queries Limine's SMP response populated before kernel_main.
-    let total = unsafe { hal::smp_cpu_count() }.min(MAX_CPUS as u32);
+    let total = unsafe { hal::smp_cpu_count() };
     let bsp_lapic = unsafe { hal::smp_bsp_lapic_id() };
     if total <= 1 {
         console::ok();
@@ -107,6 +115,9 @@ pub fn init() {
     let kernel_cr3 = mm::kernel_root();
     let mut logical = 1u32;
     for idx in 0..total {
+        if logical as usize >= MAX_CPUS {
+            break;
+        }
         let mut lapic = 0u32;
         if !unsafe { hal::smp_cpu_lapic_id(idx, &mut lapic) } || lapic == bsp_lapic {
             continue;
@@ -123,10 +134,8 @@ pub fn init() {
     }
 
     let expected = logical;
-    for _ in 0..50_000_000u64 {
-        if online_cpus() >= expected {
-            break;
-        }
+    let start_tick = sched::ticks();
+    while online_cpus() < expected && sched::ticks().wrapping_sub(start_tick) < 500 {
         core::hint::spin_loop();
     }
     assert_eq!(online_cpus(), expected, "AP cores failed to come online");

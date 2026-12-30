@@ -157,12 +157,14 @@ extern "C" fn interrupt_dispatch(stack: *mut Frame) -> *mut Frame {
             crate::console::poll_keyboard();
             // SAFETY: IRQ1 is on the master 8259 PIC.
             unsafe { hal::timer_eoi() };
+            crate::user::notify_input();
             stack
         }
         36 => {
             crate::console::poll_serial();
             // SAFETY: IRQ4 is on the master 8259 PIC.
             unsafe { hal::timer_eoi() };
+            crate::user::notify_input();
             stack
         }
         crate::apic::VEC_TIMER => {

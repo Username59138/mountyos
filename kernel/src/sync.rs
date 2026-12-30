@@ -42,6 +42,7 @@ impl<T> IrqCell<T> {
                 }
             }
             // SAFETY: exclusive ownership is held for this call and references cannot escape.
+            crate::smp::sync_local_tlb();
             let result = f(unsafe { &mut *self.value.get() });
             self.owner.store(UNLOCKED, Ordering::Release);
             result

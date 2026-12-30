@@ -195,7 +195,7 @@ extern void ap_trampoline(struct limine_smp_info *info);
 uint32_t smp_cpu_count(void) {
     const struct limine_smp_response *resp = smp_request.response;
     if (!resp || resp->cpu_count == 0) return 1;
-    return resp->cpu_count > 16 ? 16 : (uint32_t)resp->cpu_count;
+    return resp->cpu_count > UINT32_MAX ? UINT32_MAX : (uint32_t)resp->cpu_count;
 }
 
 uint32_t smp_bsp_lapic_id(void) {
@@ -213,7 +213,8 @@ bool smp_cpu_lapic_id(uint32_t index, uint32_t *out) {
 
 void smp_start_ap(uint32_t index, uint32_t logical_id) {
     const struct limine_smp_response *resp = smp_request.response;
-    if (!resp || index >= resp->cpu_count || !resp->cpus || !resp->cpus[index])
+    if (!resp || logical_id == 0 || logical_id >= 16 || index >= resp->cpu_count
+        || !resp->cpus || !resp->cpus[index])
         return;
     struct limine_smp_info *info = resp->cpus[index];
     info->extra_argument = (uint64_t)logical_id;
