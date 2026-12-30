@@ -174,4 +174,18 @@ syscall_entry:
     popq %rbp
     ret
 
+/* Switch RSP to a fresh 16-byte aligned kernel stack and jump to entry(arg).
+ * RDI = stack_top, ESI = arg, RDX = entry function pointer. */
+.global jump_with_stack
+.type jump_with_stack, @function
+jump_with_stack:
+    movq %rdi, %rsp
+    andq $-16, %rsp
+    movl %esi, %edi
+    xorq %rbp, %rbp
+    call *%rdx
+1:  cli
+    hlt
+    jmp 1b
+
 .section .note.GNU-stack,"",@progbits

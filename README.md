@@ -4,10 +4,10 @@ A small, Plan 9-inspired operating system built around namespaces and capabiliti
 
 **0.0.1 · Kernel bring-up & early userspace** — Limine loads a freestanding x86-64 kernel
 and a USTAR `tar` initramfs.
-It manages physical and virtual memory and preempts kernel threads on one CPU.
+It manages physical and virtual memory, boots secondary CPUs via Limine SMP and xAPIC
+timers/IPIs, and runs static ELF64 Ring 3 processes in parallel across all online cores
+with the 17 calls in the [draft ABI](docs/KERNEL.md#6-kernel-abi).
 The in-memory VFS supports mount namespaces, delegation, copy-on-write and a console node (`/cons`).
-The kernel runs static ELF64 programs in Ring 3, preempts user processes
-and implements the 17 calls in the [draft ABI](docs/KERNEL.md#6-kernel-abi).
 A persistent [init](userspace/init/main.rs) (PID 1) starts system services (`logd` at `/srv/log`,
 `tuidd` at `/srv/tuid`) and supervises interactive user sessions via `/apps/login` and a non-POSIX
 [shell](userspace/shell/main.rs) (`/apps/sh`) built on [libmounty](userspace/libs/libmounty/),
@@ -26,8 +26,10 @@ A persistent [init](userspace/init/main.rs) (PID 1) starts system services (`log
   a separate slot for kernel allocations. The kernel tests mapping, translation,
   rollback and unmapping before enabling the dynamic kernel heap.
 - The 8259 PIC delivers PIT ticks at about 100 Hz (IRQ0), PS/2 keyboard input (IRQ1)
-  and COM1 serial input (IRQ4). The round-robin scheduler grows its worker table on demand
-  and assigns each worker a guarded 64 KiB stack.
+  and COM1 serial input (IRQ4). After verifying kernel thread preemption on the BSP,
+  the kernel maps the xAPIC MMIO page, calibrates the per-CPU 100 Hz LAPIC timer against
+  the PIT, brings up secondary CPUs via Limine SMP (with per-CPU GDT/TSS/IST/`GS_BASE`),
+  and verifies parallel execution and cross-CPU TLB shootdown IPIs.
 - The VFS exercises directory listings, file handles, read-only mounts,
   RAM overlays and revocation. After checking that all temporary allocations
   have been freed, the kernel creates the bootstrap namespace with `/ns` mounted.
@@ -49,7 +51,7 @@ A persistent [init](userspace/init/main.rs) (PID 1) starts system services (`log
 Two test threads each wait for the other to start without yielding. The kernel
 checks their stack contents and verifies that all stack frames were reclaimed
 before printing `MOUNTY_BOOT_OK`. The current target needs four-level paging,
-NX, SYSCALL and a PC-compatible PIC and PIT. Only the bootstrap processor runs.
+NX, SYSCALL, xAPIC (or legacy PIC/PIT fallback) and up to 16 SMP CPUs.
 
 ## Build and run
 
@@ -124,13 +126,16 @@ can implement graceful shutdown through their own service protocols.
 ## Ring 3 and the draft ABI
 
 Each process has private lower-half page tables, a guarded 64 KiB stack and
-a descriptor table. The user scheduler rotates runnable processes on the
-bootstrap CPU. The system supports anonymous, file and service mappings.
+a descriptor table. The multi-core user scheduler runs Ring 3 processes in parallel
+across all online CPUs (up to 16) while serializing VFS/namespace/syscall state
+and synchronizing kernel unmaps via cross-CPU TLB shootdown IPIs. The boot suite
+verifies shared-memory Ring 3 atomics across cores (`-smp 4`).
+The system supports anonymous, file and service mappings.
 A server registers a path with `serve` and uses its descriptor to handle
 client operations. The [kernel specification](docs/KERNEL.md#6-kernel-abi)
 describes the wire format, limits and current error behavior.
 
-This is an experimental single-CPU kernel with an early userspace (`/apps/login`, `/apps/sh`,
+This is an experimental SMP x86-64 kernel with an early userspace (`/apps/login`, `/apps/sh`,
 user accounts, `/srv/log`, `/srv/tuid`, `mpm` and core utilities).
 It has no persistent disk storage, networking or dynamic linker yet.
 

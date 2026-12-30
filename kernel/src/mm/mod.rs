@@ -61,14 +61,16 @@ pub fn init() {
 }
 
 fn with_space<R>(f: impl FnOnce(&mut Space) -> R) -> R {
-    VM.with(|vm| f(vm.as_mut().expect("memory not initialized")))
+    VM.with(|vm| {
+        crate::smp::sync_local_tlb();
+        f(vm.as_mut().expect("memory not initialized"))
+    })
 }
 
 pub fn free_frames() -> usize {
     with_space(|vm| vm.frames.count)
 }
 
-#[allow(dead_code)]
 pub fn kernel_root() -> usize {
     with_space(|vm| vm.root())
 }
@@ -120,4 +122,5 @@ pub unsafe fn release_stack(top: usize) {
             vm.stack_floor = vm.slot_end();
         }
     });
+    let _ = crate::smp::shootdown_tlb();
 }

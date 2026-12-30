@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 // Matches the push order in interrupts.S, then the IA-32e hardware frame.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Frame {
     r15: u64,
     r14: u64,

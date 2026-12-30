@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Single-CPU user processes. Each entry returns to the kernel CR3 before
-//! dispatch, rotation or teardown.
+//! Multi-core user processes. Ring 3 execution runs in parallel across all
+//! online CPUs while VFS/namespace/syscall state is serialized under `RUN_LOCK`.
+//! Each user trap restores the kernel CR3 before dispatch, rotation, or teardown.
 use crate::{
-    console, elf, hal,
+    apic, console, elf, hal,
     interrupts::Frame,
     mm::{self, UserSpace},
-    sched,
+    sched, smp,
+    sync::IrqCell,
     syscall::{self, Files},
     vfs::{self, Kind, Namespace},
 };
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use mounty_abi::syscall as abi;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,7 +35,7 @@ pub(crate) struct Program {
     bytes: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Stop {
     Exit(i32),
     Fault(u64, u64),
@@ -51,12 +54,6 @@ impl Stop {
             Self::Removed => String::from("removed\n"),
         }
     }
-}
-
-enum Step {
-    Ran,
-    Blocked,
-    Stop(Stop),
 }
 
 impl Program {
@@ -108,7 +105,7 @@ impl Program {
     fn run(self) -> Stop {
         let mut tasks = Tasks::default();
         tasks.add(self, 0, &vfs::Group::new()).unwrap();
-        tasks.drain(Some(20), |_, _| {})
+        tasks.drain(Some(20))
     }
 }
 
@@ -176,129 +173,348 @@ impl Tasks {
         self.add(program, parent, group)
     }
 
-    fn slice(&mut self, task: &mut Task, limit: Option<u64>) -> Step {
-        let Some(mut quantum) = task.group.quantum(task.pid) else {
-            return Step::Stop(Stop::Removed);
-        };
-        let program = &mut task.program;
-        program.memory.revalidate();
-        if !task.files.resume(&mut program.memory, &mut program.frame) {
-            return Step::Blocked;
-        }
-        // Bound syscall-heavy slices even if a pending PIT IRQ is delayed.
-        for _ in 0..32 {
-            let frame = &mut task.program.frame;
-            if frame.cs != 0x33 || frame.ss != 0x2b || frame.rip >= 1 << 47 || frame.rsp >= 1 << 47
-            {
-                return Step::Stop(Stop::InvalidReturn);
-            }
-            frame.flags = (frame.flags & 0xcd5) | 0x202;
-            // SAFETY: private live root and canonical lower-half frame. No
-            // nested user entry. Every trap first restores the kernel CR3.
-            unsafe { hal::user_enter(task.program.memory.root(), frame) };
-            match frame.vector {
-                256 if frame.rax == abi::Call::Exit as u64 => {
-                    return Step::Stop(Stop::Exit(frame.rdi as i32))
-                }
-                256 => {
-                    let removing = frame.rax == abi::Call::Remove as u64;
-                    let result = syscall::dispatch(task, self).unwrap_or_else(|e| e);
-                    task.program.frame.rax = result as u64;
-                    if removing && task.group.quantum(task.pid).is_none() {
-                        return Step::Stop(Stop::Removed);
-                    }
-                    if task.files.waiting() || result == abi::EAGAIN {
-                        return Step::Ran;
-                    }
-                    task.program.memory.revalidate();
-                }
-                32 => {
-                    // SAFETY: the CPU entered through IRQ0, with interrupts masked.
-                    unsafe { hal::timer_eoi() };
-                    sched::tick();
-                    if !crate::apic::enabled() {
-                        task.ticks += 1;
-                        if limit.is_some_and(|max| task.ticks >= max) {
-                            return Step::Stop(Stop::Timeout);
-                        }
-                        quantum -= 1;
-                        if quantum == 0 {
-                            return Step::Ran;
-                        }
-                    }
-                }
-                crate::apic::VEC_TIMER => {
-                    crate::apic::on_timer_irq();
-                    task.ticks += 1;
-                    if limit.is_some_and(|max| task.ticks >= max) {
-                        return Step::Stop(Stop::Timeout);
-                    }
-                    quantum -= 1;
-                    if quantum == 0 {
-                        return Step::Ran;
-                    }
-                }
-                crate::apic::VEC_IPI_WAKE => crate::apic::on_wake_ipi(),
-                crate::apic::VEC_IPI_TLB => crate::apic::on_tlb_ipi(),
-                crate::apic::VEC_SPURIOUS => (),
-                33 => {
-                    console::poll_keyboard();
-                    // SAFETY: the CPU entered through IRQ1, with interrupts masked.
-                    unsafe { hal::timer_eoi() };
-                }
-                36 => {
-                    console::poll_serial();
-                    // SAFETY: the CPU entered through IRQ4, with interrupts masked.
-                    unsafe { hal::timer_eoi() };
-                }
-                vector => return Step::Stop(Stop::Fault(vector, frame.error)),
-            }
-        }
-        Step::Ran
+    fn drain(self, limit: Option<u64>) -> Stop {
+        self.drain_inner(limit, false, |_, _| {})
     }
 
-    fn drain(&mut self, limit: Option<u64>, mut observe: impl FnMut(u64, &Stop)) -> Stop {
-        let mut first = None;
-        let mut blocked = 0usize;
-        while let Some(mut task) = self.ready.pop_front() {
-            match hal::without_irqs(|| self.slice(&mut task, limit)) {
-                Step::Stop(stop) => {
-                    blocked = 0;
-                    task.group.retire(task.pid, &stop.reason());
-                    observe(task.pid, &stop);
-                    if task.pid == 1 {
-                        first = Some(stop);
+    fn drain_observe(self, limit: Option<u64>, observe: impl FnMut(u64, &Stop)) -> Stop {
+        self.drain_inner(limit, true, observe)
+    }
+
+    fn drain_inner(
+        self,
+        limit: Option<u64>,
+        record_events: bool,
+        mut observe: impl FnMut(u64, &Stop),
+    ) -> Stop {
+        RUN_LOCK.with(|slot| {
+            assert!(slot.0.is_none(), "nested user scheduler drain");
+            slot.0 = Some(SharedRun {
+                tasks: self,
+                limit,
+                in_flight: [const { None }; smp::MAX_CPUS],
+                active: 0,
+                first: None,
+                events: Vec::new(),
+                record_events,
+            });
+        });
+        notify_workers(false);
+        let cpu = hal::cpu_id() as usize;
+        loop {
+            match pick_task(cpu) {
+                Pick::Run {
+                    root,
+                    frame,
+                    quantum,
+                    ticks,
+                    limit,
+                } => {
+                    let outcome =
+                        hal::without_irqs(|| run_user_burst(root, frame, quantum, ticks, limit));
+                    complete_task(cpu, outcome);
+                }
+                Pick::Idle(epoch) => idle_wait(epoch),
+                Pick::Done(_) => break,
+            }
+        }
+        let (first, events) = RUN_LOCK.with(|slot| {
+            let run = slot.0.take().expect("active user scheduler run");
+            assert!(
+                run.tasks.ready.is_empty() && run.active == 0,
+                "user scheduler drained with active tasks"
+            );
+            (run.first, run.events)
+        });
+        for (pid, stop) in events {
+            observe(pid, &stop);
+        }
+        first.expect("initial task")
+    }
+}
+
+struct SharedRun {
+    tasks: Tasks,
+    limit: Option<u64>,
+    in_flight: [Option<Task>; smp::MAX_CPUS],
+    active: usize,
+    first: Option<Stop>,
+    events: Vec<(u64, Stop)>,
+    record_events: bool,
+}
+
+struct RunSlot(Option<SharedRun>);
+
+// SAFETY: All access to `SharedRun` (including non-Send `Rc`/`RefCell` VFS state
+// inside `Tasks` and `Task`) is strictly serialized by `RUN_LOCK`. No reference
+// escapes the lock, and `SharedRun` is dropped on BSP once `active == 0`.
+unsafe impl Send for RunSlot {}
+
+static RUN_LOCK: IrqCell<RunSlot> = IrqCell::new(RunSlot(None));
+static WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static IDLE_CPUS: AtomicU32 = AtomicU32::new(0);
+
+enum Pick {
+    Run {
+        root: usize,
+        frame: Frame,
+        quantum: u8,
+        ticks: u64,
+        limit: Option<u64>,
+    },
+    Idle(u64),
+    Done(u64),
+}
+
+enum TrapOutcome {
+    Syscall { frame: Frame, ticks: u64 },
+    Preempted { frame: Frame, ticks: u64 },
+    Stop(Stop),
+}
+
+fn notify_workers(force_ipi: bool) {
+    WAKE_EPOCH.fetch_add(1, Ordering::Release);
+    if smp::online_cpus() > 1 && (force_ipi || IDLE_CPUS.load(Ordering::Acquire) > 0) {
+        apic::broadcast_ipi(apic::VEC_IPI_WAKE);
+    }
+}
+
+fn finish_stop(run: &mut SharedRun, task: Task, stop: Stop) {
+    let pid = task.pid;
+    task.group.retire(pid, &stop.reason());
+    drop(task);
+    if pid == 1 {
+        run.first = Some(stop);
+    }
+    if run.record_events {
+        run.events.push((pid, stop));
+    }
+}
+
+fn pick_task(cpu: usize) -> Pick {
+    let mut retired = false;
+    let pick = RUN_LOCK.with(|slot| {
+        let Some(run) = slot.0.as_mut() else {
+            return Pick::Idle(WAKE_EPOCH.load(Ordering::Acquire));
+        };
+        let mut checked = 0usize;
+        let mut total = run.tasks.ready.len();
+        while checked < total {
+            let Some(mut task) = run.tasks.ready.pop_front() else {
+                break;
+            };
+            let Some(quantum) = task.group.quantum(task.pid) else {
+                finish_stop(run, task, Stop::Removed);
+                retired = true;
+                checked = 0;
+                total = run.tasks.ready.len();
+                continue;
+            };
+            task.program.memory.revalidate();
+            if !task
+                .files
+                .resume(&mut task.program.memory, &mut task.program.frame)
+            {
+                run.tasks.ready.push_back(task);
+                checked += 1;
+                continue;
+            }
+            let frame = task.program.frame;
+            if frame.cs != 0x33 || frame.ss != 0x2b || frame.rip >= 1 << 47 || frame.rsp >= 1 << 47
+            {
+                finish_stop(run, task, Stop::InvalidReturn);
+                retired = true;
+                checked = 0;
+                total = run.tasks.ready.len();
+                continue;
+            }
+            let root = task.program.memory.root();
+            let ticks = task.ticks;
+            let limit = run.limit;
+            run.in_flight[cpu] = Some(task);
+            run.active += 1;
+            return Pick::Run {
+                root,
+                frame,
+                quantum,
+                ticks,
+                limit,
+            };
+        }
+        let epoch = WAKE_EPOCH.load(Ordering::Acquire);
+        if run.tasks.ready.is_empty() && run.active == 0 {
+            Pick::Done(epoch)
+        } else {
+            Pick::Idle(epoch)
+        }
+    });
+    if retired {
+        notify_workers(false);
+    }
+    pick
+}
+
+fn run_user_burst(
+    root: usize,
+    mut frame: Frame,
+    mut quantum: u8,
+    mut ticks: u64,
+    limit: Option<u64>,
+) -> TrapOutcome {
+    loop {
+        frame.flags = (frame.flags & 0xcd5) | 0x202;
+        // SAFETY: private live root owned by this CPU's in-flight slot and
+        // canonical lower-half frame. Every trap first restores the kernel CR3.
+        unsafe { hal::user_enter(root, &mut frame) };
+        match frame.vector {
+            256 if frame.rax == abi::Call::Exit as u64 => {
+                return TrapOutcome::Stop(Stop::Exit(frame.rdi as i32));
+            }
+            256 => {
+                return TrapOutcome::Syscall { frame, ticks };
+            }
+            32 => {
+                // SAFETY: the CPU entered through IRQ0, with interrupts masked.
+                unsafe { hal::timer_eoi() };
+                sched::tick();
+                if !apic::enabled() {
+                    ticks += 1;
+                    if limit.is_some_and(|max| ticks >= max) {
+                        return TrapOutcome::Stop(Stop::Timeout);
+                    }
+                    quantum = quantum.saturating_sub(1);
+                    if quantum == 0 {
+                        return TrapOutcome::Preempted { frame, ticks };
                     }
                 }
-                Step::Ran => {
-                    blocked = 0;
-                    self.ready.push_back(task);
+            }
+            apic::VEC_TIMER => {
+                apic::on_timer_irq();
+                ticks += 1;
+                if limit.is_some_and(|max| ticks >= max) {
+                    return TrapOutcome::Stop(Stop::Timeout);
                 }
-                Step::Blocked => {
-                    self.ready.push_back(task);
-                    blocked += 1;
-                    if blocked >= self.ready.len() {
-                        blocked = 0;
-                        // SAFETY: mask IRQs across the emptiness check so an
-                        // input IRQ cannot race with `sti; hlt`.
-                        let flags = unsafe { hal::irq_save() };
-                        if console::has_input() {
-                            unsafe { hal::irq_restore(flags) };
-                        } else {
-                            unsafe { hal::wait_interrupt() };
-                        }
+                quantum = quantum.saturating_sub(1);
+                if quantum == 0 {
+                    return TrapOutcome::Preempted { frame, ticks };
+                }
+            }
+            apic::VEC_IPI_WAKE => {
+                apic::on_wake_ipi();
+                return TrapOutcome::Preempted { frame, ticks };
+            }
+            apic::VEC_IPI_TLB => apic::on_tlb_ipi(),
+            apic::VEC_SPURIOUS => (),
+            33 => {
+                console::poll_keyboard();
+                // SAFETY: the CPU entered through IRQ1, with interrupts masked.
+                unsafe { hal::timer_eoi() };
+                notify_workers(false);
+            }
+            36 => {
+                console::poll_serial();
+                // SAFETY: the CPU entered through IRQ4, with interrupts masked.
+                unsafe { hal::timer_eoi() };
+                notify_workers(false);
+            }
+            vector => return TrapOutcome::Stop(Stop::Fault(vector, frame.error)),
+        }
+    }
+}
+
+fn complete_task(cpu: usize, outcome: TrapOutcome) {
+    let mut wake = false;
+    let mut force_ipi = false;
+    RUN_LOCK.with(|slot| {
+        let run = slot.0.as_mut().expect("active user scheduler run");
+        let mut task = run.in_flight[cpu].take().expect("in-flight task");
+        run.active -= 1;
+        match outcome {
+            TrapOutcome::Stop(stop) => {
+                finish_stop(run, task, stop);
+                wake = true;
+            }
+            TrapOutcome::Preempted { frame, ticks } => {
+                task.program.frame = frame;
+                task.ticks = ticks;
+                if task.group.quantum(task.pid).is_none() {
+                    finish_stop(run, task, Stop::Removed);
+                    wake = true;
+                } else {
+                    run.tasks.ready.push_back(task);
+                }
+            }
+            TrapOutcome::Syscall { frame, ticks } => {
+                task.program.frame = frame;
+                task.ticks = ticks;
+                let call = frame.rax;
+                let removing = call == abi::Call::Remove as u64;
+                let result = syscall::dispatch(&mut task, &mut run.tasks).unwrap_or_else(|e| e);
+                task.program.frame.rax = result as u64;
+                if removing && task.group.quantum(task.pid).is_none() {
+                    finish_stop(run, task, Stop::Removed);
+                    wake = true;
+                    force_ipi = true;
+                } else {
+                    let blocked = task.files.waiting();
+                    task.program.memory.revalidate();
+                    run.tasks.ready.push_back(task);
+                    if removing {
+                        wake = true;
+                        force_ipi = true;
+                    } else if blocked
+                        || call == abi::Call::Spawn as u64
+                        || call == abi::Call::Write as u64
+                        || call == abi::Call::Close as u64
+                    {
+                        wake = true;
                     }
                 }
             }
         }
-        first.expect("initial task")
+    });
+    if wake {
+        notify_workers(force_ipi);
+    }
+}
+
+fn idle_wait(seen_epoch: u64) {
+    IDLE_CPUS.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: mask IRQs across epoch and console checks so an IPI or input
+    // IRQ cannot race with `sti; hlt`.
+    let flags = unsafe { hal::irq_save() };
+    if WAKE_EPOCH.load(Ordering::Acquire) != seen_epoch || console::has_input() {
+        unsafe { hal::irq_restore(flags) };
+    } else {
+        unsafe { hal::wait_interrupt() };
+    }
+    IDLE_CPUS.fetch_sub(1, Ordering::AcqRel);
+}
+
+pub fn ap_worker_loop() -> ! {
+    let cpu = hal::cpu_id() as usize;
+    loop {
+        match pick_task(cpu) {
+            Pick::Run {
+                root,
+                frame,
+                quantum,
+                ticks,
+                limit,
+            } => {
+                let outcome =
+                    hal::without_irqs(|| run_user_burst(root, frame, quantum, ticks, limit));
+                complete_task(cpu, outcome);
+            }
+            Pick::Idle(epoch) | Pick::Done(epoch) => idle_wait(epoch),
+        }
     }
 }
 
 const PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ring3.elf"));
 
 pub fn init(ns: &Namespace) {
-    // SAFETY: GDT, TSS and IDT installed, one CPU, no active user frames.
+    // SAFETY: per-CPU GDT, TSS and IDT installed on BSP; no active user frames yet.
     assert!(unsafe { hal::syscall_init() }, "SYSCALL not supported");
     let before = (mm::free_frames(), mm::used_bytes());
     exercise(ns);
@@ -366,6 +582,7 @@ fn exercise(ns: &Namespace) {
     }
     exercise_processes(&source);
     exercise_resources(&source);
+    exercise_smp(&source);
     for (case, expected) in [
         (8, Stop::Exit(37)),
         (1, Stop::Fault(13, 0)),  // HLT at CPL3
@@ -437,7 +654,7 @@ pub fn launch_init(ns: &Namespace) -> ! {
         tasks.spawn(0, &sys, ns, ns.bind(0).unwrap(), "/init", &[]),
         Ok(1)
     );
-    let stop = tasks.drain(None, |_, _| {});
+    let stop = tasks.drain(None);
     panic!("PID 1 stopped unexpectedly: {stop:?}");
 }
 
@@ -457,7 +674,7 @@ fn exercise_processes(source: &Namespace) {
         tasks.add(program, 0, group).unwrap();
     }
     let mut seen = 0;
-    tasks.drain(Some(100), |pid, stop| {
+    tasks.drain_observe(Some(100), |pid, stop| {
         let expected = match pid {
             1 => Stop::Timeout,
             2 | 4 | 7 | 9 => Stop::Exit(0),
@@ -495,7 +712,7 @@ fn exercise_resources(source: &Namespace) {
         let mut tasks = Tasks::default();
         tasks.add(program, 0, &vfs::Group::new()).unwrap();
         let mut count = 0;
-        tasks.drain(Some(200), |pid, result| {
+        tasks.drain_observe(Some(200), |pid, result| {
             if pid == 1 && *result == Stop::Exit(1) {
                 console::ok();
                 println!("Large mmap: ENOMEM and recovery verified");
@@ -517,4 +734,40 @@ fn exercise_resources(source: &Namespace) {
     );
     console::ok();
     println!("Growth: 21 tasks, 48 FDs, 48 namespaces, 49 mappings and 21 services");
+}
+
+fn exercise_smp(source: &Namespace) {
+    let before = (mm::free_frames(), mm::used_bytes());
+    {
+        let ns = Namespace::new();
+        ns.create("/smp_buf", Kind::File).unwrap();
+        ns.open("/smp_buf").unwrap().write(&[0u8; 4096]).unwrap();
+        let group = vfs::Group::new();
+        let mut tasks = Tasks::default();
+        assert_eq!(
+            tasks.spawn(0, &group, source, ns.bind(0).unwrap(), "/probe", b"smp0\0"),
+            Ok(1)
+        );
+        assert_eq!(
+            tasks.spawn(0, &group, source, ns.bind(0).unwrap(), "/probe", b"smp1\0"),
+            Ok(2)
+        );
+        let mut count = 0usize;
+        tasks.drain_observe(Some(100), |pid, stop| {
+            assert_eq!(stop, &Stop::Exit(0), "smp worker {pid}");
+            count += 1;
+        });
+        assert_eq!(count, 2);
+        let mut raw = [0u8; 24];
+        assert_eq!(ns.open("/smp_buf").unwrap().read(&mut raw).unwrap(), 24);
+        let sum = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        assert_eq!(sum, 100_000, "SMP Ring 3 atomic counter mismatch");
+    }
+    assert_eq!(
+        (mm::free_frames(), mm::used_bytes()),
+        before,
+        "SMP Ring 3 probe leak"
+    );
+    console::ok();
+    println!("SMP Ring 3: parallel shared-memory atomics verified");
 }

@@ -91,6 +91,17 @@ extern "C" {
     pub fn read_msr(reg: u32) -> u64;
     pub fn write_msr(reg: u32, value: u64);
     pub fn flush_tlb_all();
+    pub fn smp_cpu_count() -> u32;
+    pub fn smp_bsp_lapic_id() -> u32;
+    pub fn smp_cpu_lapic_id(index: u32, out: *mut u32) -> bool;
+    pub fn smp_configure_ap(
+        logical_id: u32,
+        kernel_cr3: usize,
+        run_top: usize,
+        entry_top: usize,
+        ist_top: usize,
+    );
+    pub fn smp_start_ap(index: u32, logical_id: u32);
     pub fn syscall_init() -> bool;
     pub fn user_enter(root: usize, frame: *mut crate::interrupts::Frame);
     pub fn irq_save() -> u64;

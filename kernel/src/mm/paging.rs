@@ -235,6 +235,7 @@ impl Space {
             assert!(unsafe { self.unmap(addr + i * PAGE) });
         }
         self.heap_hint = self.heap_hint.min(addr);
+        let _ = crate::smp::shootdown_tlb();
     }
 
     pub fn slot_end(&self) -> usize {

@@ -22,13 +22,13 @@ Read the design specifications before making architectural or ABI changes:
 | Path | Purpose | License |
 | --- | --- | --- |
 | `abi/` | Shared ABI (`#![no_std]`, `#![forbid(unsafe_code)]`): `MountMode`, syscall numbers, error codes, `Stat`, `serve` protocol, `user.ld` | `MIT` |
-| `kernel/arch/x86_64/` | Entry (`entry.S`), GDT/TSS/IDT & Ring 3 trampolines (`interrupts.S`, `cpu.c`), Limine/UART/framebuffer/PIC/PIT (`hal.c`), `link.ld` | `GPL-3.0-only` |
-| `kernel/src/` | Core `no_std` kernel (`#![deny(unsafe_op_in_unsafe_fn)]`) | `GPL-3.0-only` |
-| `kernel/src/mm/` | Frame bitmap PMM (`frames.rs`), 4-level paging (`paging.rs`), per-process lower half & `Buffer`/`mmap` (`paging/user.rs`), slab + page-run heap (`heap.rs`) | `GPL-3.0-only` |
-| `kernel/src/vfs/` | Single-threaded in-memory VFS (`#![forbid(unsafe_code)]`): `mod.rs`, `mount.rs`, `ram.rs`, `nsfs.rs`, `procfs.rs` (with `wait` and orphan reparenting), `boot.rs`, and `Backend::Cons` | `GPL-3.0-only` |
+| `kernel/arch/x86_64/` | Entry (`entry.S`), per-CPU GDT/TSS/IST/`GS_BASE`/`swapgs` & Ring 3 trampolines (`interrupts.S`, `cpu.c`), Limine/SMP/UART/framebuffer/PIC/PIT (`hal.c`), `link.ld` | `GPL-3.0-only` |
+| `kernel/src/` | Core `no_std` kernel (`#![deny(unsafe_op_in_unsafe_fn)]`): `apic.rs` (xAPIC timer/IPIs), `smp.rs` (Limine AP bring-up & TLB shootdown), `sync.rs` (IRQ-safe spinlock) | `GPL-3.0-only` |
+| `kernel/src/mm/` | Frame bitmap PMM (`frames.rs`), 4-level paging & uncacheable MMIO (`paging.rs`), per-process lower half & `Buffer`/`mmap` (`paging/user.rs`), slab + page-run heap (`heap.rs`) | `GPL-3.0-only` |
+| `kernel/src/vfs/` | In-memory VFS (`#![forbid(unsafe_code)]`, serialized by `RUN_LOCK` under SMP): `mod.rs`, `mount.rs`, `ram.rs`, `nsfs.rs`, `procfs.rs` (with `wait` and orphan reparenting), `boot.rs`, and `Backend::Cons` | `GPL-3.0-only` |
 | `kernel/src/elf.rs`, `kernel/src/tar.rs` | Checked static ELF64 parser and USTAR `tar` initramfs parser (`#![forbid(unsafe_code)]`) | `GPL-3.0-only` |
-| `kernel/src/sched.rs` | Single-CPU preemptive kernel thread scheduler (PIT IRQ0 ~100 Hz) | `GPL-3.0-only` |
-| `kernel/src/user.rs` | Ring 3 process loader, task queue with `hlt` idle, IRQ1/IRQ4 handling, boot probes, initramfs unpack and persistent PID 1 launch | `GPL-3.0-only` |
+| `kernel/src/sched.rs` | BSP preemptive kernel thread scheduler probe (PIT IRQ0 ~100 Hz) | `GPL-3.0-only` |
+| `kernel/src/user.rs` | Multi-core Ring 3 process loader & parallel scheduler (`RUN_LOCK` + `VEC_IPI_WAKE`), IRQ1/IRQ4 handling, boot & SMP probes, initramfs unpack and persistent PID 1 launch | `GPL-3.0-only` |
 | `kernel/src/syscall.rs`, `kernel/src/syscall/service.rs` | Syscall dispatcher (17 calls), blocking `/cons` & `/proc/.../wait` reads, and userspace `serve` hub/mailboxes | `GPL-3.0-only` |
 | `userspace/libs/libmounty/` | Freestanding userspace library: syscall wrappers, RAII `Fd`/`Ns`, `/io/stdin` & `/io/stdout`, `srv` endpoint codec, `Args`, `mmap`-backed `Heap` | `MIT` |
 | `userspace/libs/libmpm/` | App & executable launcher (`#![forbid(unsafe_code)]`): `base/manifest` parser, `/self/base` & `/self/data` (`DataMode`), `input=`/`stdin=`/`stdout=` redirection | `MIT` |
@@ -59,8 +59,8 @@ rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests && build/t
 ### Full Build and QEMU Suite (Matches `.github/workflows/boot.yml`)
 ```sh
 make image
-make test             # host tests + QEMU boot (256M, 64M serial-only, 16M OOM serial-only)
-make test-shell       # interactive login/orig/bob, /apps/sh, logd, mpm, tuid/su over COM1
+make test             # host tests + QEMU boot (256M 1-CPU & 4-CPU SMP, 64M serial-only, 16M OOM serial-only)
+make test-shell       # interactive login/orig/bob, /apps/sh, logd, mpm, tuid/su over COM1 (1-CPU & 4-CPU SMP)
 make test-tty         # serial echo round-trip (build/tty.iso)
 make test-panic       # panic handler with and without VGA (build/panic.iso)
 make test-exceptions  # divide error and unmapped page fault CR2 checks
@@ -74,8 +74,9 @@ python3 tests/boot.py build/mountyos.iso --uefi /path/to/OVMF_CODE_4M.fd
 ## Critical Invariants and Safety Rules
 
 ### Locking, Interrupts, and Kernel Stacks
-- **Single-CPU BSP model:** `IrqCell` masks IRQs and panics on recursive borrow. Never block, yield, or re-enable interrupts inside an `IrqCell::with` closure.
-- **Strict lock order:** `HEAP -> VM`. Never allocate from the Rust heap while holding `VM` (`mm::with_space`).
+- **SMP spinlock model (up to 16 CPUs):** `IrqCell` is an IRQ-safe TTAS spinlock that masks IRQs, tracks the owning CPU ID, and panics on same-CPU recursive borrow. Never block, yield, or re-enable interrupts inside an `IrqCell::with` closure.
+- **Strict lock order:** `RUN_LOCK -> HEAP -> VM` (`PRINT_LOCK` and `INPUT` are leaves). Never allocate from the Rust heap while holding `VM` (`mm::with_space`), and never wait synchronously for cross-CPU TLB acks while holding `VM` (use generation-based `smp::shootdown_tlb()` + `smp::sync_local_tlb()`).
+- **Per-CPU GS & `swapgs`:** each CPU owns its own GDT, TSS, IST, entry stack, and `cpu_local` struct pointed to by `IA32_GS_BASE` (swapped via `swapgs` on Ring 3 <-> Ring 0 transitions). Never write `0` to `%gs` after `cpu_init_tables`, as that clears `IA32_GS_BASE`.
 - **Stack reclamation:** `sched::switch` runs on the interrupted thread's stack with `IF=0`; never release the currently executing stack before `iretq` switches off it (use the `retired` slot pattern).
 
 ### Memory and Leak Discipline

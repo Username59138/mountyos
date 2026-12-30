@@ -14,6 +14,12 @@ REQUEST(".limine_requests") static volatile struct limine_framebuffer_request sc
 REQUEST(".limine_requests") static volatile struct limine_module_request modules = {
     .id = LIMINE_MODULE_REQUEST
 };
+REQUEST(".limine_requests") static volatile struct limine_smp_request smp_request = {
+    .id = LIMINE_SMP_REQUEST,
+    .revision = 0,
+    .response = NULL,
+    .flags = 0
+};
 REQUEST(".limine_requests_end") static volatile LIMINE_REQUESTS_END_MARKER
 
 bool boot_supported(void) {
@@ -183,3 +189,33 @@ void timer_init(void) {
     outb(0x21, 0xec);
 }
 void timer_eoi(void) { outb(0x20, 0x20); }
+
+extern void ap_trampoline(struct limine_smp_info *info);
+
+uint32_t smp_cpu_count(void) {
+    const struct limine_smp_response *resp = smp_request.response;
+    if (!resp || resp->cpu_count == 0) return 1;
+    return resp->cpu_count > 16 ? 16 : (uint32_t)resp->cpu_count;
+}
+
+uint32_t smp_bsp_lapic_id(void) {
+    const struct limine_smp_response *resp = smp_request.response;
+    return resp ? resp->bsp_lapic_id : 0;
+}
+
+bool smp_cpu_lapic_id(uint32_t index, uint32_t *out) {
+    const struct limine_smp_response *resp = smp_request.response;
+    if (!resp || index >= resp->cpu_count || !resp->cpus || !resp->cpus[index])
+        return false;
+    *out = resp->cpus[index]->lapic_id;
+    return true;
+}
+
+void smp_start_ap(uint32_t index, uint32_t logical_id) {
+    const struct limine_smp_response *resp = smp_request.response;
+    if (!resp || index >= resp->cpu_count || !resp->cpus || !resp->cpus[index])
+        return;
+    struct limine_smp_info *info = resp->cpus[index];
+    info->extra_argument = (uint64_t)logical_id;
+    __atomic_store_n(&info->goto_address, ap_trampoline, __ATOMIC_RELEASE);
+}

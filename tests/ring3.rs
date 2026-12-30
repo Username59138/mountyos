@@ -6,7 +6,11 @@
 #[path = "../abi/src/syscall.rs"]
 mod abi;
 use abi::{Call, Stat};
-use core::{arch::asm, ptr};
+use core::{
+    arch::asm,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 static mut INITIAL: u64 = 41;
 static mut BSS: u64 = 0;
@@ -52,6 +56,8 @@ pub extern "C" fn _start(case: usize, args: usize, size: usize) -> ! {
             (1, b"orphan_child\0") => loop {
                 core::hint::spin_loop();
             },
+            (1, b"smp0\0") => smp_worker(0),
+            (1, b"smp1\0") => smp_worker(1),
             _ => exit(90),
         }
     }
@@ -591,4 +597,21 @@ fn resources() -> ! {
         close(fd);
     }
     exit(low_memory as usize)
+}
+
+fn smp_worker(id: usize) -> ! {
+    let fd = open("/smp_buf", false);
+    let page = map(fd, 4096);
+    // SAFETY: 4 KiB page-aligned writable mapping backed by a shared RAM file.
+    let slots = unsafe { &*(page as *const [AtomicU64; 4]) };
+    slots[id].store(1, Ordering::Release);
+    while slots[1 - id].load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    for _ in 0..50_000 {
+        slots[2].fetch_add(1, Ordering::Relaxed);
+    }
+    unmap(page, 4096);
+    close(fd);
+    exit(0)
 }

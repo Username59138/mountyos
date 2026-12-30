@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <cpuid.h>
+#include <limine.h>
 
 #define MAX_CPUS 16
 
@@ -43,11 +44,18 @@ _Static_assert(offsetof(struct cpu_local, cpu_id) == 24, "cpu_id offset");
 extern void load_segments(const struct descriptor *gdtr);
 extern const uintptr_t vector_table[256];
 extern void syscall_entry(void);
+extern void jump_with_stack(uintptr_t stack_top, uint32_t arg, void (*entry)(uint32_t))
+    __attribute__((noreturn));
+extern void ap_rust_main(uint32_t cpu_id) __attribute__((noreturn));
 
 static struct cpu_local cpus[MAX_CPUS];
 static struct gate idt[256] __attribute__((aligned(16)));
 static uint8_t bsp_emergency[3][16384] __attribute__((aligned(16)));
 static uint8_t bsp_entry_stack[16384] __attribute__((aligned(16)));
+static uintptr_t ap_run_top[MAX_CPUS];
+static uintptr_t ap_entry_top[MAX_CPUS];
+static uintptr_t ap_ist_top[MAX_CPUS];
+static uintptr_t smp_kernel_cr3 = 0;
 static volatile bool percpu_ready = false;
 
 uint64_t read_msr(uint32_t reg) {
@@ -209,4 +217,29 @@ bool syscall_init(void) {
     __asm__ volatile ("rdmsr" : "=a"(a), "=d"(d) : "c"(0xc0000080u));
     write_msr(0xc0000080, ((uint64_t)d << 32) | a | 1); // EFER.SCE
     return true;
+}
+
+void smp_configure_ap(
+    uint32_t logical_id,
+    uintptr_t kernel_cr3,
+    uintptr_t run_top,
+    uintptr_t entry_top,
+    uintptr_t ist_top
+) {
+    if (logical_id == 0 || logical_id >= MAX_CPUS) return;
+    smp_kernel_cr3 = kernel_cr3;
+    ap_run_top[logical_id] = run_top;
+    ap_entry_top[logical_id] = entry_top;
+    ap_ist_top[logical_id] = ist_top;
+}
+
+void ap_trampoline(struct limine_smp_info *info) {
+    uint32_t id = (uint32_t)info->extra_argument;
+    uint32_t lapic_id = info->lapic_id;
+    /* Must enable EFER.NXE and CR0.WP BEFORE loading our NX kernel page tables. */
+    (void)paging_prepare();
+    activate_root(smp_kernel_cr3);
+    cpu_init_tables(id, lapic_id, ap_entry_top[id], ap_ist_top[id], ap_ist_top[id], ap_ist_top[id]);
+    (void)syscall_init();
+    jump_with_stack(ap_run_top[id], id, ap_rust_main);
 }

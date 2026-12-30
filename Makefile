@@ -10,6 +10,7 @@ ARCHIVE := build/limine-$(LIMINE_REV).tar.gz
 ISO := build/mountyos.iso
 ROOT := build/iso-root
 QEMU ?= qemu-system-x86_64
+SMP ?= 2
 TAR ?= tar
 
 .PHONY: all kernel image run test test-panic test-exceptions fmt-check clean
@@ -217,12 +218,13 @@ image: kernel build/initramfs.tar
 	$(LIMINE)/limine bios-install $(ISO)
 
 run: image
-	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
+	$(QEMU) -m 256M -smp $(SMP) -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
 
 test: image test-vfs test-elf test-tar test-libmounty test-libmpm test-libuser test-shell-lang
 	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
+	python3 tests/boot.py $(ISO) --qemu $(QEMU) --smp 4
 	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only --ram 64M
 	python3 tests/boot.py $(ISO) --qemu $(QEMU) --serial-only --ram 16M
 
@@ -264,6 +266,7 @@ test-tty: tty-image
 
 test-shell: image
 	python3 tests/boot.py $(ISO) --qemu $(QEMU) --shell
+	python3 tests/boot.py $(ISO) --qemu $(QEMU) --shell --smp 4
 
 .PHONY: test-vfs
 test-vfs:

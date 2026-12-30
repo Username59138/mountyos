@@ -20,6 +20,7 @@ def main():
     modes.add_argument("--divide", action="store_true")
     modes.add_argument("--fault", action="store_true")
     parser.add_argument("--ram", default="256M", help="guest RAM size for QEMU")
+    parser.add_argument("--smp", type=int, default=1, help="vCPU count for QEMU")
     parser.add_argument("--serial-only", action="store_true")
     parser.add_argument("--uefi", type=Path, help="OVMF code firmware file")
     args = parser.parse_args()
@@ -34,9 +35,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "serial.log"
         cmd = [
-            args.qemu, "-accel", "tcg", "-m", args.ram, "-boot", "d",
-            "-cdrom", str(args.iso), "-display", "none", "-nic", "none",
-            "-no-reboot", "-serial", "stdio", "-monitor", "none",
+            args.qemu, "-accel", "tcg", "-m", args.ram, "-smp", str(args.smp),
+            "-boot", "d", "-cdrom", str(args.iso), "-display", "none",
+            "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none",
         ]
         if args.serial_only:
             cmd += ["-vga", "none"]
@@ -202,6 +203,11 @@ def main():
             "[ok] PIC / PIT: IRQ0 at 100 Hz",
             "[ok] Scheduler: 2 threads preempted, stacks reclaimed",
             "[ok] APIC: LAPIC id=",
+            (
+                f"[ok] SMP: {args.smp} CPUs online, parallel execution and TLB IPI verified"
+                if args.smp > 1
+                else "[ok] SMP: 1 CPU online"
+            ),
             "[ok] VFS: RAM files, directories and handles",
             "[ok] Namespaces: delegation, CoW and revocation verified",
             "[ok] /ns: child paths, cloning and revocation verified",
@@ -214,6 +220,7 @@ def main():
             "[ok] Services: open, stat, read, write, close and shared buffer verified",
             "[ok] Console: /cons stdin/stdout mounts verified",
             "[ok] Growth: 21 tasks, 48 FDs, 48 namespaces, 49 mappings and 21 services",
+            "[ok] SMP Ring 3: parallel shared-memory atomics verified",
             "[ok] User faults: privilege, supervisor, RX, NX, guard and timeout verified",
         ])
         if not args.panic and not args.echo:

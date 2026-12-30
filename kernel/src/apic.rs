@@ -94,7 +94,6 @@ pub fn send_ipi(dest_apic_id: u32, vector: u64) {
 }
 
 /// Broadcast a fixed-delivery IPI to all other CPUs (excluding the sender).
-#[allow(dead_code)]
 pub fn broadcast_ipi(vector: u64) {
     if !enabled() {
         return;
@@ -140,6 +139,7 @@ pub fn on_wake_ipi() {
 pub fn on_tlb_ipi() {
     // SAFETY: reloads CR3 to flush non-global TLB entries on this CPU.
     unsafe { hal::flush_tlb_all() };
+    crate::smp::ack_tlb_ipi();
     TLB_IPIS.fetch_add(1, Ordering::Relaxed);
     eoi();
 }

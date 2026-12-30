@@ -4,7 +4,7 @@
 
 **Related document** · [MountyOS userspace](USERSPACE.md)
 
-**Implemented in 0.0.1** · On x86-64, the kernel sets up the GDT, TSS and IDT, handles exceptions and reads the Limine memory map. The [memory manager](../kernel/src/mm/) allocates 4 KiB physical pages, manages kernel mappings and grows and shrinks the kernel heap on demand. The [scheduler](../kernel/src/sched.rs) uses the PIT to switch between kernel threads on a single CPU. Kernel threads share one address space. The [VFS](../kernel/src/vfs/) runs in memory and supports namespaces, `/proc` groups and an early `/cons` console node (COM1 IRQ4 + PS/2 IRQ1). The [user scheduler](../kernel/src/user.rs) runs static ELF64 programs with private address spaces, unpacks a USTAR `tar` initramfs (`initramfs.tar`), implements the 17 calls in section 6 and launches persistent [init](../userspace/init/main.rs) as PID 1 supervising `/apps/sh`.
+**Implemented in 0.0.1** · On x86-64, the kernel sets up per-CPU GDT, TSS, IST, `GS_BASE`/`swapgs` and a shared IDT, handles exceptions, reads the Limine memory map, maps xAPIC MMIO with a PIT-calibrated 100 Hz periodic LAPIC timer, and brings up secondary CPUs via Limine SMP (up to 16 cores) with cross-CPU TLB shootdown IPIs. The [memory manager](../kernel/src/mm/) allocates 4 KiB physical pages, manages kernel mappings and grows and shrinks the kernel heap on demand. The [VFS](../kernel/src/vfs/) runs in memory (serialized under `RUN_LOCK`) and supports namespaces, `/proc` groups and an early `/cons` console node (COM1 IRQ4 + PS/2 IRQ1). The [multi-core user scheduler](../kernel/src/user.rs) runs static ELF64 programs in parallel across all online CPUs with private address spaces, unpacks a USTAR `tar` initramfs (`initramfs.tar`), implements the 17 calls in section 6 and launches persistent [init](../userspace/init/main.rs) as PID 1 supervising `logd`, `tuidd`, `/apps/login` and `/apps/sh`.
 
 Mounty Kernel provides memory, CPU time and access to resources through the virtual filesystem (VFS). It checks where a process obtained access and which operations the grant permits. The distribution decides who can see a home directory and which profile a browser receives.
 
@@ -113,7 +113,7 @@ Suppose Bob can see Alice's directory through a public view. He creates an empty
 
 In 0.0.1, `restrict` downgrades a mount and its nested mounts to `W_READ`. Before each operation, an open handle rechecks the chain of grants, the mount and the node's identity. After revocation or file replacement, operations through the stale handle return `Error::Access`. A downgrade alone preserves read access.
 
-The single-CPU scheduler rechecks mapped backing objects before returning to userspace. A revoked path removes the mapping. A read-only downgrade clears the writable page bit. Concurrent access on multiple CPUs will require additional synchronization.
+The multi-core user scheduler serializes VFS/namespace mutations under `RUN_LOCK` and rechecks each task's mapped backing objects on syscall return and reschedule. A revoked path removes the mapping. A read-only downgrade clears the writable page bit. Kernel page unmaps broadcast cross-CPU TLB shootdown IPIs.
 
 ## 6. Kernel ABI
 

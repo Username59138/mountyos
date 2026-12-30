@@ -15,6 +15,7 @@ mod hal;
 mod interrupts;
 mod mm;
 mod sched;
+mod smp;
 mod sync;
 mod syscall;
 #[cfg(not(feature = "tty-echo"))]
@@ -55,6 +56,7 @@ pub extern "C" fn kernel_main() -> ! {
     mm::init();
     sched::init();
     apic::init();
+    smp::init();
     let bootstrap_ns = vfs::init();
     user::init(&bootstrap_ns);
     println!();
