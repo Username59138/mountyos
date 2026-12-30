@@ -66,6 +66,15 @@ impl<const N: usize> Write for PathBuf<N> {
     }
 }
 
+fn trim_abs(target: &str) -> &str {
+    let trimmed = target.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
 /// Resolve an absolute path (either a direct binary like `/apps/sh/base/main`
 /// or an app directory like `/apps/sh`) into `out` without heap allocation.
 pub fn resolve_abs_into<const N: usize>(
@@ -73,21 +82,22 @@ pub fn resolve_abs_into<const N: usize>(
     target: &str,
     out: &mut PathBuf<N>,
 ) -> Result<bool, Error> {
-    let trimmed = if target == "/" {
-        "/"
-    } else {
-        target.trim_end_matches('/')
-    };
+    let trimmed = trim_abs(target);
     let kind = probe.kind(trimmed).ok_or(Error::NotFound)?;
     if kind == Kind::File {
         out.clear();
         out.write_str(trimmed).map_err(|_| Error::BufferTooSmall)?;
         return Ok(false);
     }
+    let prefix = if trimmed == "/" { "" } else { trimmed };
     let mut manifest_path = PathBuf::<256>::new();
-    write!(manifest_path, "{trimmed}/base/manifest").map_err(|_| Error::BufferTooSmall)?;
-    let mut manifest_bytes = [0u8; 512];
+    write!(manifest_path, "{prefix}/base/manifest").map_err(|_| Error::BufferTooSmall)?;
+    // Read up to 513 bytes so manifests exceeding 512 bytes are rejected rather than silently truncated.
+    let mut manifest_bytes = [0u8; 513];
     let entry = if let Some(n) = probe.read_manifest(manifest_path.as_str(), &mut manifest_bytes) {
+        if n > 512 {
+            return Err(Error::InvalidManifest);
+        }
         let text =
             core::str::from_utf8(&manifest_bytes[..n]).map_err(|_| Error::InvalidManifest)?;
         parse_manifest_entry(text)?.unwrap_or("main")
@@ -95,7 +105,7 @@ pub fn resolve_abs_into<const N: usize>(
         "main"
     };
     out.clear();
-    write!(out, "{trimmed}/base/{entry}").map_err(|_| Error::BufferTooSmall)?;
+    write!(out, "{prefix}/base/{entry}").map_err(|_| Error::BufferTooSmall)?;
     if probe.kind(out.as_str()) == Some(Kind::File) {
         Ok(true)
     } else {
@@ -126,17 +136,14 @@ impl Resolved {
 
 #[cfg(feature = "alloc")]
 fn resolve_abs(probe: &mut impl Probe, target: &str) -> Result<Resolved, Error> {
-    let trimmed = if target == "/" {
-        "/"
-    } else {
-        target.trim_end_matches('/')
-    };
+    let trimmed = trim_abs(target);
     let mut binary = PathBuf::<512>::new();
     let is_app = resolve_abs_into(probe, trimmed, &mut binary)?;
     if is_app {
+        let prefix = if trimmed == "/" { "" } else { trimmed };
         Ok(Resolved::App {
             app_dir: String::from(trimmed),
-            base_dir: format!("{trimmed}/base"),
+            base_dir: format!("{prefix}/base"),
             binary: String::from(binary.as_str()),
         })
     } else {
@@ -158,7 +165,7 @@ pub fn resolve(
     if target.starts_with('/') {
         return resolve_abs(probe, target);
     }
-    if target.contains('/') {
+    if target == "." || target == ".." || target.contains('/') {
         return Err(Error::NotFound);
     }
     for dir in search_dirs {

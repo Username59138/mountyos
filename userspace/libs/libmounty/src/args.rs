@@ -40,6 +40,10 @@ impl<'a> Args<'a> {
             }
         }
     }
+
+    pub fn next_str(&mut self) -> Option<Result<&'a str, core::str::Utf8Error>> {
+        self.next_bytes().map(core::str::from_utf8)
+    }
 }
 
 impl<'a> Iterator for Args<'a> {

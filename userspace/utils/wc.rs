@@ -60,7 +60,9 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     }
     match io::open_stdin().and_then(|fd| count_fd(&fd)) {
         Ok(c) => {
-            let _ = writeln!(stdout, "{} {} {}", c.lines, c.words, c.bytes);
+            if writeln!(stdout, "{} {} {}", c.lines, c.words, c.bytes).is_err() {
+                sys::exit(1);
+            }
             sys::exit(0)
         }
         Err(e) => {

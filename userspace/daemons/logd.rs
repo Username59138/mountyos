@@ -13,13 +13,14 @@ use libmounty::{
 
 const SERVE_PATH: &str = "/srv/log";
 const ARCHIVE_PATH: &str = "/cfg/log";
-const MAX_CLIENTS: usize = 8;
+const MAX_CLIENTS: usize = 32;
 const LINE_CAP: usize = 256;
 const ARCHIVE_CAP: usize = 8192;
 
 #[derive(Clone, Copy)]
 struct Slot {
     object: u64,
+    last_used: u64,
     len: usize,
     buf: [u8; LINE_CAP],
 }
@@ -28,6 +29,7 @@ impl Slot {
     const fn empty() -> Self {
         Self {
             object: 0,
+            last_used: 0,
             len: 0,
             buf: [0; LINE_CAP],
         }
@@ -36,6 +38,7 @@ impl Slot {
 
 struct LogState {
     slots: [Slot; MAX_CLIENTS],
+    seq: u64,
     archive: [u8; ARCHIVE_CAP],
     archive_len: usize,
     archive_fd: Option<Fd>,
@@ -45,6 +48,7 @@ impl LogState {
     fn new() -> Self {
         let mut state = Self {
             slots: [Slot::empty(); MAX_CLIENTS],
+            seq: 0,
             archive: [0; ARCHIVE_CAP],
             archive_len: 0,
             archive_fd: None,
@@ -57,10 +61,14 @@ impl LogState {
         self.archive_fd = None;
         let _ = sys::remove(ARCHIVE_PATH);
         if let Ok(fd) = Fd::open(ARCHIVE_PATH, true) {
-            if self.archive_len > 0 {
-                let _ = fd.write_all(&self.archive[..self.archive_len]);
+            let ok = if self.archive_len > 0 {
+                fd.write_all(&self.archive[..self.archive_len]).is_ok()
+            } else {
+                true
+            };
+            if ok {
+                self.archive_fd = Some(fd);
             }
-            self.archive_fd = Some(fd);
         }
     }
 
@@ -102,14 +110,26 @@ impl LogState {
     }
 
     fn open(&mut self, object: u64) -> isize {
-        for slot in &mut self.slots {
-            if slot.object == 0 {
-                slot.object = object;
-                slot.len = 0;
-                return 0;
-            }
-        }
-        abi::EMFILE
+        self.seq = self.seq.wrapping_add(1);
+        let idx = self
+            .slots
+            .iter()
+            .position(|s| s.object == 0)
+            .unwrap_or_else(|| {
+                let oldest = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                self.flush_slot(oldest);
+                oldest
+            });
+        self.slots[idx].object = object;
+        self.slots[idx].last_used = self.seq;
+        self.slots[idx].len = 0;
+        0
     }
 
     fn flush_slot(&mut self, idx: usize) {
@@ -126,6 +146,8 @@ impl LogState {
         let Some(idx) = self.slots.iter().position(|s| s.object == object) else {
             return abi::EBADF;
         };
+        self.seq = self.seq.wrapping_add(1);
+        self.slots[idx].last_used = self.seq;
         for &b in data {
             if b == b'\r' {
                 continue;
@@ -134,8 +156,14 @@ impl LogState {
                 self.flush_slot(idx);
                 continue;
             }
+            // Strip ANSI escape sequences and other control bytes to prevent terminal injection.
+            let safe = if (b < 0x20 && b != b'\t') || b == 0x7f {
+                b'?'
+            } else {
+                b
+            };
             let len = self.slots[idx].len;
-            self.slots[idx].buf[len] = b;
+            self.slots[idx].buf[len] = safe;
             self.slots[idx].len = len + 1;
             if self.slots[idx].len == LINE_CAP {
                 self.flush_slot(idx);
@@ -198,7 +226,6 @@ pub extern "C" fn _start() -> ! {
     loop {
         match ep.recv(&mut packet) {
             Ok(req) => state.handle(&ep, req),
-            Err(abi::EINVAL) => continue,
             Err(_) => sys::exit(0),
         }
     }

@@ -117,7 +117,11 @@ impl Parser {
                 self.skip_newlines();
                 if !matches!(self.peek(), Some(Token::RParen)) {
                     loop {
-                        params.push(self.expect_ident()?);
+                        let param = self.expect_ident()?;
+                        if params.iter().any(|p| p == &param) {
+                            return Err(format!("duplicate parameter '{param}' in def '{name}'"));
+                        }
+                        params.push(param);
                         self.skip_newlines();
                         if matches!(self.peek(), Some(Token::Comma)) {
                             self.next();
@@ -142,7 +146,10 @@ impl Parser {
                 let else_branch = if matches!(self.peek(), Some(Token::Else)) {
                     self.next();
                     if matches!(self.peek(), Some(Token::If)) {
-                        vec![self.parse_stmt()?]
+                        self.enter()?;
+                        let nested = self.parse_stmt();
+                        self.leave();
+                        vec![nested?]
                     } else {
                         self.parse_block()?
                     }
@@ -228,12 +235,19 @@ impl Parser {
     }
 
     fn parse_not(&mut self) -> Result<Expr, String> {
-        if matches!(self.peek(), Some(Token::Not)) {
+        let mut count = 0usize;
+        while matches!(self.peek(), Some(Token::Not)) {
+            if self.depth + count >= MAX_PARSE_DEPTH {
+                return Err(String::from("expression nesting too deep"));
+            }
             self.next();
-            let expr = self.parse_not()?;
-            return Ok(Expr::Unary(UnaryOp::Not, Box::new(expr)));
+            count += 1;
         }
-        self.parse_cmp()
+        let mut expr = self.parse_cmp()?;
+        for _ in 0..count {
+            expr = Expr::Unary(UnaryOp::Not, Box::new(expr));
+        }
+        Ok(expr)
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, String> {
@@ -287,12 +301,19 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        if matches!(self.peek(), Some(Token::Minus)) {
+        let mut count = 0usize;
+        while matches!(self.peek(), Some(Token::Minus)) {
+            if self.depth + count >= MAX_PARSE_DEPTH {
+                return Err(String::from("expression nesting too deep"));
+            }
             self.next();
-            let expr = self.parse_unary()?;
-            return Ok(Expr::Unary(UnaryOp::Neg, Box::new(expr)));
+            count += 1;
         }
-        self.parse_postfix()
+        let mut expr = self.parse_postfix()?;
+        for _ in 0..count {
+            expr = Expr::Unary(UnaryOp::Neg, Box::new(expr));
+        }
+        Ok(expr)
     }
 
     fn parse_call_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
@@ -306,6 +327,9 @@ impl Parser {
                     && matches!(self.peek_at(1), Some(Token::Eq))
                 {
                     let key = self.expect_ident()?;
+                    if kwargs.iter().any(|(k, _)| k == &key) {
+                        return Err(format!("duplicate keyword argument '{key}'"));
+                    }
                     self.next();
                     let val = self.parse_expr()?;
                     kwargs.push((key, val));

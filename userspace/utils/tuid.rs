@@ -11,10 +11,10 @@ use core::fmt::Write as _;
 use libmounty::{
     args::Args,
     io::{self, Fd},
-    sys, Heap,
+    sys, Heap, MountMode,
 };
 use libuser::{
-    passwd::{find_user, ORIG_USER},
+    passwd::{find_user, valid_username, ORIG_USER, PASSWD_PATH},
     session::{
         build_user_ns, call_tuid, encode_args, log_event, read_line_prompt, read_passwd,
         sanitize_log_field, spawn_command, wait_pid, zeroize_string,
@@ -32,8 +32,15 @@ fn run_direct_if_privileged(
     cmd: &str,
     cmd_args: &[String],
 ) -> Option<i32> {
-    let table = read_passwd().ok()?;
-    let Some(entry) = find_user(&table, target) else {
+    let st = sys::stat(PASSWD_PATH).ok()?;
+    if st.mode != MountMode::Write as u8 {
+        return None;
+    }
+    let mut table = read_passwd().ok()?;
+    let entry_owned =
+        find_user(&table, target).map(|e| (String::from(e.name), String::from(e.home)));
+    zeroize_string(&mut table);
+    let Some((name, home)) = entry_owned else {
         let _ = writeln!(out, "tuid: unknown user '{target}'");
         return Some(1);
     };
@@ -44,14 +51,14 @@ fn run_direct_if_privileged(
             return Some(2);
         }
     };
-    let ns = match build_user_ns(entry.name, entry.home) {
+    let ns = match build_user_ns(&name, &home) {
         Ok(ns) => ns,
         Err(err) => {
             let _ = writeln!(out, "tuid: {err}");
             return Some(1);
         }
     };
-    let pid = match spawn_command(&ns, cmd, &arg_bytes) {
+    let pid = match spawn_command(&ns, &name, cmd, &arg_bytes) {
         Ok(pid) => pid,
         Err(err) => {
             let _ = writeln!(out, "tuid: {err}");
@@ -69,26 +76,39 @@ fn run_direct_if_privileged(
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
-    // SAFETY: kernel passes a valid NUL-separated argument block on the stack.
-    let args: Vec<String> = unsafe { Args::from_raw(argc, ptr, len) }
-        .map(String::from)
-        .collect();
     let Ok(mut out) = io::open_stdout() else {
         sys::exit(1);
     };
+    // SAFETY: kernel passes a valid NUL-separated argument block on the stack.
+    let mut raw_args = unsafe { Args::from_raw(argc, ptr, len) };
+    let mut args = Vec::new();
+    while let Some(res) = raw_args.next_str() {
+        let Ok(s) = res else {
+            let _ = writeln!(out, "tuid: invalid UTF-8 argument");
+            sys::exit(2);
+        };
+        args.push(String::from(s));
+    }
 
     let mut target = String::from(ORIG_USER);
     let mut i = 0usize;
     if args.get(i).map(String::as_str) == Some("-u") {
         let Some(u) = args.get(i + 1) else {
-            let _ = writeln!(out, "usage: tuid [-u <user>] <cmd> [args...]");
+            let _ = writeln!(out, "usage: tuid [-u <user>] [--] <cmd> [args...]");
             sys::exit(2);
         };
         target = u.clone();
         i += 2;
     }
+    if args.get(i).map(String::as_str) == Some("--") {
+        i += 1;
+    }
     if i >= args.len() {
-        let _ = writeln!(out, "usage: tuid [-u <user>] <cmd> [args...]");
+        let _ = writeln!(out, "usage: tuid [-u <user>] [--] <cmd> [args...]");
+        sys::exit(2);
+    }
+    if !valid_username(&target) {
+        let _ = writeln!(out, "tuid: invalid username '{target}'");
         sys::exit(2);
     }
     let cmd = &args[i];

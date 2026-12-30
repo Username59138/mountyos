@@ -67,7 +67,9 @@ fn fmt_err(op: &str, code: isize) -> String {
     format!("{op}: {} ({code})", io::err_name(code))
 }
 
-pub fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
+const DEFAULT_READ_LIMIT: usize = 1024 * 1024;
+
+pub fn read_fd_limit(fd: &Fd, max_bytes: usize) -> Result<Vec<u8>, isize> {
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
     loop {
@@ -75,9 +77,17 @@ pub fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
         if n == 0 {
             break;
         }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(abi::ENOMEM);
+        }
+        out.try_reserve(n).map_err(|_| abi::ENOMEM)?;
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
+}
+
+pub fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
+    read_fd_limit(fd, DEFAULT_READ_LIMIT)
 }
 
 fn alloc_tmp_path(prefix: &str) -> Result<String, String> {
@@ -113,10 +123,12 @@ fn prepare_self_dir(ns_id: u64) -> Result<(), String> {
 }
 
 fn prepare_self_base(ns_id: u64, base_dir: &str) {
+    // Always detach any inherited `/self/base` first so a missing `/ns` never
+    // leaks the launcher's own base directory into the child.
+    let _ = sys::unmount(ns_id, "/self/base");
     if prepare_self_dir(ns_id).is_err() {
         return;
     }
-    let _ = sys::unmount(ns_id, "/self/base");
     let _ = sys::mount(ns_id, base_dir, "/self/base", MountMode::Read);
 }
 
@@ -161,9 +173,9 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
     let needs_io_edit =
         capture || opts.stdin.is_some() || opts.input.is_some() || opts.stdout.is_some();
     let custom_ns = opts.ns.filter(|&id| id != abi::NS_SELF);
-    if custom_ns.is_some() && needs_io_edit {
+    if custom_ns.is_some() && (needs_io_edit || !matches!(opts.data, DataMode::None)) {
         return Err(String::from(
-            "cannot capture or redirect stdin/input/stdout on a custom ns; mount /io/* in that ns or use output=\"exit-code\"/\"stream\"",
+            "cannot capture, mount /self/data, or redirect stdin/input/stdout on a custom ns; mount them in that ns or use output=\"exit-code\"/\"stream\"",
         ));
     }
 
@@ -221,6 +233,14 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
     }
 
     if let Some(stdout_dst) = opts.stdout {
+        if let Ok(st) = sys::stat(stdout_dst) {
+            if st.kind == abi::DIR {
+                if let Some(tmp) = &input_path {
+                    let _ = sys::remove(tmp);
+                }
+                return Err(fmt_err("create stdout", abi::EISDIR));
+            }
+        }
         let _ = sys::remove(stdout_dst);
         let res = Fd::open(stdout_dst, true)
             .map_err(|e| fmt_err("create stdout", e))

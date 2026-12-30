@@ -3,7 +3,7 @@
 //! Resolves both direct executables (e.g. `/apps/echo/base/main`) and
 //! application directories (e.g. `/apps/echo` -> `/apps/echo/base/main`).
 #![no_std]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;

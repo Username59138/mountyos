@@ -17,27 +17,38 @@ const ALIGN: usize = 16;
 struct Block {
     size: usize,
     free: bool,
+    chunk_start: bool,
     next: *mut Block,
 }
 
 const HEADER: usize = size_of::<Block>();
 const _: () = assert!(HEADER % ALIGN == 0);
 
-pub trait Pager {
+/// Backing page provider for [`Heap`].
+///
+/// # Safety
+/// `map(len)` must return either null or a non-overlapping, page-aligned
+/// (`4096`) writable memory region of at least `len` bytes that stays valid
+/// until passed to `unmap`.
+pub unsafe trait Pager {
     fn map(&self, len: usize) -> *mut u8;
-    /// SAFETY: `ptr` and `len` must match an earlier `map` call.
+    /// # Safety
+    /// `ptr` and `len` must match an earlier `map` call and no references into
+    /// the region may remain.
     unsafe fn unmap(&self, ptr: *mut u8, len: usize);
 }
 
 pub struct SysPager;
 
-impl Pager for SysPager {
+// SAFETY: kernel anonymous `mmap` returns disjoint 4096-byte aligned writable regions.
+unsafe impl Pager for SysPager {
     fn map(&self, len: usize) -> *mut u8 {
         sys::mmap_anon(len, true).unwrap_or(ptr::null_mut())
     }
 
     unsafe fn unmap(&self, ptr: *mut u8, len: usize) {
-        let _ = sys::munmap(ptr, len);
+        // SAFETY: caller upholds `Pager::unmap` preconditions.
+        let _ = unsafe { sys::munmap(ptr, len) };
     }
 }
 
@@ -55,6 +66,9 @@ impl State {
         unsafe {
             while !(*block).next.is_null() {
                 let next = (*block).next;
+                if (*next).chunk_start {
+                    break;
+                }
                 let end = (block as *mut u8).add(HEADER + (*block).size);
                 if (*next).free && end == next as *mut u8 {
                     (*block).size += HEADER + (*next).size;
@@ -90,6 +104,7 @@ impl State {
             block.write(Block {
                 size: CHUNK - HEADER,
                 free: true,
+                chunk_start: true,
                 next: self.head,
             });
             self.head = block;
@@ -111,6 +126,7 @@ impl State {
                             next.write(Block {
                                 size: rest_size,
                                 free: true,
+                                chunk_start: false,
                                 next: (*cursor).next,
                             });
                             (*cursor).size = need;
@@ -175,14 +191,19 @@ impl<P> Heap<P> {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         assert!(
             !self.busy.swap(true, Ordering::Acquire),
             "recursive heap borrow"
         );
+        let _guard = Guard(&self.busy);
         // SAFETY: exclusive access granted by `busy`.
-        let result = f(unsafe { &mut *self.state.get() });
-        self.busy.store(false, Ordering::Release);
-        result
+        f(unsafe { &mut *self.state.get() })
     }
 }
 

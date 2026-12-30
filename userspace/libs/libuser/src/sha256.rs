@@ -43,8 +43,9 @@ impl Sha256 {
             self.block_len += take;
             data = &data[take..];
             if self.block_len == 64 {
-                let b = self.block;
+                let mut b = self.block;
                 compress(&mut self.state, &b);
+                zeroize_bytes(&mut b);
                 self.block_len = 0;
             }
         }
@@ -52,6 +53,7 @@ impl Sha256 {
             let mut b = [0u8; 64];
             b.copy_from_slice(&data[..64]);
             compress(&mut self.state, &b);
+            zeroize_bytes(&mut b);
             data = &data[64..];
         }
         if !data.is_empty() {
@@ -66,22 +68,23 @@ impl Sha256 {
         self.block_len += 1;
         if self.block_len > 56 {
             self.block[self.block_len..].fill(0);
-            let b = self.block;
+            let mut b = self.block;
             compress(&mut self.state, &b);
+            zeroize_bytes(&mut b);
             self.block_len = 0;
         }
         self.block[self.block_len..56].fill(0);
         self.block[56..64].copy_from_slice(&bits.to_be_bytes());
-        let b = self.block;
+        let mut b = self.block;
         compress(&mut self.state, &b);
+        zeroize_bytes(&mut b);
 
         let mut out = [0u8; 32];
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         zeroize_bytes(&mut self.block);
-        self.state.fill(0);
-        core::hint::black_box(&self.state);
+        libmounty::zeroize_u32(&mut self.state);
         out
     }
 }
@@ -130,6 +133,7 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     for i in 0..8 {
         state[i] = state[i].wrapping_add(delta[i]);
     }
+    libmounty::zeroize_u32(&mut w);
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -153,18 +157,19 @@ pub const PBKDF2_ITERS: u32 = 4096;
 /// Maximum accepted iteration count when verifying stored hashes (prevents DoS).
 pub const MAX_PBKDF2_ITERS: u32 = 100_000;
 
-/// Overwrite a byte slice with zeros and prevent dead-store elimination.
+/// Overwrite a byte slice with zeros using volatile stores so the compiler
+/// cannot eliminate the wipe as a dead store.
 pub fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    core::hint::black_box(buf);
+    libmounty::zeroize(buf);
 }
 
 /// HMAC-SHA256 (`RFC 2104` / `RFC 4231`).
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = sha256(key);
+        let mut hashed = sha256(key);
         k_block[..32].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -200,8 +205,9 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     // Precompute ipad/opad once for the password key so each iteration avoids key setup.
     let mut k_block = [0u8; 64];
     if password.len() > 64 {
-        let hashed = sha256(password);
+        let mut hashed = sha256(password);
         k_block[..32].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
     } else {
         k_block[..password.len()].copy_from_slice(password);
     }

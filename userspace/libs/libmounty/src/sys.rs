@@ -243,8 +243,13 @@ pub fn mmap(fd: u64, len: usize, flags: u64) -> Result<*mut u8, isize> {
     check(rc).map(|addr| addr as *mut u8)
 }
 
-pub fn munmap(addr: *mut u8, len: usize) -> Result<(), isize> {
-    // SAFETY: kernel checks exact region match before unmapping.
+/// Unmap a previously mapped region.
+///
+/// # Safety
+/// No live references, pointers, or allocator structures may remain pointing
+/// into `[addr, addr + len)`.
+pub unsafe fn munmap(addr: *mut u8, len: usize) -> Result<(), isize> {
+    // SAFETY: caller guarantees no live references remain in the unmapped range.
     check_unit(unsafe { raw::call3(Call::Munmap as u64, addr as usize, len, 0) })
 }
 

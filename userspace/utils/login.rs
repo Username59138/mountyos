@@ -11,10 +11,10 @@ use alloc::format;
 use core::fmt::Write as _;
 use libmounty::{io, sys, Heap};
 use libuser::{
-    passwd::{find_user, valid_username, verify_dummy_password, verify_password},
+    passwd::authenticate,
     session::{
         build_user_ns, init_passwd, log_event, read_passwd, sanitize_log_field, spawn_shell,
-        wait_pid, zeroize_string, LineReader,
+        wait_pid, zeroize_string, LineReader, ReadEvent,
     },
 };
 
@@ -37,18 +37,22 @@ pub extern "C" fn _start() -> ! {
     );
     let mut reader = LineReader::new(&stdin);
     loop {
-        let Some(raw_user) = reader.read_line(&mut stdout, "login: ", true) else {
-            continue;
+        let raw_user = match reader.read_event(&mut stdout, "login: ", true) {
+            ReadEvent::Line(line) => line,
+            ReadEvent::Cancel => continue,
+            ReadEvent::Eof => sys::exit(0),
         };
         let user = raw_user.trim();
         if user.is_empty() {
             continue;
         }
-        let Some(mut password) = reader.read_line(&mut stdout, "password: ", false) else {
-            continue;
+        let mut password = match reader.read_event(&mut stdout, "password: ", false) {
+            ReadEvent::Line(pw) => pw,
+            ReadEvent::Cancel => continue,
+            ReadEvent::Eof => sys::exit(0),
         };
 
-        let table = match read_passwd() {
+        let mut table = match read_passwd() {
             Ok(t) => t,
             Err(e) => {
                 zeroize_string(&mut password);
@@ -61,27 +65,21 @@ pub extern "C" fn _start() -> ! {
             }
         };
         let safe_user = sanitize_log_field(user);
-        let entry = if valid_username(user) {
-            find_user(&table, user)
-        } else {
-            None
-        };
-        let Some(entry) = entry else {
-            verify_dummy_password(&password);
-            zeroize_string(&mut password);
-            log_event(&format!("[login] failed user={safe_user}"));
-            let _ = writeln!(stdout, "login incorrect");
-            continue;
-        };
-        let ok = verify_password(&entry, &password);
+        let entry_owned = authenticate(&table, user, &password).map(|e| {
+            (
+                alloc::string::String::from(e.name),
+                alloc::string::String::from(e.home),
+            )
+        });
         zeroize_string(&mut password);
-        if !ok {
+        zeroize_string(&mut table);
+        let Some((name, home)) = entry_owned else {
             log_event(&format!("[login] failed user={safe_user}"));
             let _ = writeln!(stdout, "login incorrect");
             continue;
-        }
+        };
 
-        let ns = match build_user_ns(entry.name, entry.home) {
+        let ns = match build_user_ns(&name, &home) {
             Ok(ns) => ns,
             Err(err) => {
                 log_event(&format!("[login] ns error user={safe_user}: {err}"));
@@ -89,15 +87,16 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
         };
-        log_event(&format!("[login] ok user={safe_user}"));
-        let pid = match spawn_shell(&ns, entry.name, entry.home) {
+        let pid = match spawn_shell(&ns, &name, &home) {
             Ok(pid) => pid,
             Err(err) => {
+                log_event(&format!("[login] spawn error user={safe_user}: {err}"));
                 let _ = writeln!(stdout, "login: {err}");
                 continue;
             }
         };
         drop(ns);
+        log_event(&format!("[login] ok user={safe_user}"));
         let code = wait_pid(pid);
         log_event(&format!("[login] logout user={safe_user} code={code}"));
     }

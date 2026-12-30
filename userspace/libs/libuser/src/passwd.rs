@@ -2,7 +2,7 @@
 //! Pure parser and mutator for `/cfg/passwd` (`name:home:hash`).
 #![forbid(unsafe_code)]
 
-use crate::sha256::{ct_eq, hash_password, MAX_PBKDF2_ITERS, PBKDF2_ITERS};
+use crate::sha256::{ct_eq, hash_password, zeroize_bytes, MAX_PBKDF2_ITERS, PBKDF2_ITERS};
 
 #[cfg(feature = "alloc")]
 use alloc::{format, string::String, vec::Vec};
@@ -38,6 +38,19 @@ pub fn valid_password(password: &str) -> bool {
     password.len() <= MAX_PASSWORD_LEN && password.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
+fn valid_home_path(home: &str) -> bool {
+    if !home.starts_with('/') || home.contains('\0') || home.contains(':') {
+        return false;
+    }
+    if home == "/" {
+        return true;
+    }
+    let rest = &home[1..];
+    !rest
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 pub fn parse_line(line: &str) -> Option<Entry<'_>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -47,7 +60,7 @@ pub fn parse_line(line: &str) -> Option<Entry<'_>> {
     let name = parts.next()?;
     let home = parts.next()?;
     let hash = parts.next()?;
-    if name.is_empty() || !home.starts_with('/') {
+    if !valid_username(name) || !valid_home_path(home) {
         return None;
     }
     Some(Entry { name, home, hash })
@@ -71,27 +84,59 @@ fn parse_pbkdf2_hash(field: &str) -> Option<(u32, &str)> {
     Some((iters, hex))
 }
 
+pub fn is_valid_pbkdf2_hash(field: &str) -> bool {
+    parse_pbkdf2_hash(field).is_some()
+}
+
 /// Verify a plaintext password against a stored entry hash.
 /// An empty hash allows an empty password (used for initial `orig` bootstrap).
+/// Failed checks always run a PBKDF2 computation to equalize rejection timing.
 pub fn verify_password(entry: &Entry<'_>, password: &str) -> bool {
     if entry.hash.is_empty() {
-        return password.is_empty();
+        if password.is_empty() {
+            return true;
+        }
+        verify_dummy_password(password);
+        return false;
     }
     if entry.hash == "!" {
+        verify_dummy_password(password);
         return false;
     }
     let Some((iters, hex)) = parse_pbkdf2_hash(entry.hash) else {
+        verify_dummy_password(password);
         return false;
     };
-    let expected = hash_password(entry.name, password, iters);
-    ct_eq(hex.as_bytes(), &expected)
+    let mut expected = hash_password(entry.name, password, iters);
+    let ok = ct_eq(hex.as_bytes(), &expected);
+    zeroize_bytes(&mut expected);
+    ok
+}
+
+/// Authenticate `user` + `password` against `table` with equalized failure timing.
+pub fn authenticate<'a>(table: &'a str, user: &str, password: &str) -> Option<Entry<'a>> {
+    let entry = if valid_username(user) {
+        find_user(table, user)
+    } else {
+        None
+    };
+    let Some(entry) = entry else {
+        verify_dummy_password(password);
+        return None;
+    };
+    if verify_password(&entry, password) {
+        Some(entry)
+    } else {
+        None
+    }
 }
 
 /// Perform a dummy PBKDF2 computation so unknown-user authentication attempts
 /// take the same time as invalid-password attempts.
 pub fn verify_dummy_password(password: &str) {
-    let digest = hash_password("__unknown__", password, PBKDF2_ITERS);
-    core::hint::black_box(digest);
+    let mut digest = hash_password("__unknown__", password, PBKDF2_ITERS);
+    core::hint::black_box(&digest);
+    zeroize_bytes(&mut digest);
 }
 
 #[cfg(feature = "alloc")]

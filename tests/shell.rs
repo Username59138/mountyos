@@ -302,4 +302,25 @@ fn rejects_deep_nesting_huge_range_and_extra_builtin_args() {
     assert!(sh.eval_line("pwd(1)", false).is_err());
     assert!(sh.eval_line("ps(1)", false).is_err());
     assert!(sh.eval_line("help(1)", false).is_err());
+
+    // Deep unary/not/else-if chains must fail cleanly instead of overflowing the stack.
+    let deep_not = format!("{}true", "not ".repeat(40));
+    assert!(sh.eval_line(&deep_not, false).is_err());
+    let deep_neg = format!("{}1", "-".repeat(40));
+    assert!(sh.eval_line(&deep_neg, false).is_err());
+    let mut deep_elif = String::from("if false { 1 }");
+    for _ in 0..40 {
+        deep_elif.push_str(" else if false { 1 }");
+    }
+    assert!(sh.eval_line(&deep_elif, false).is_err());
+
+    // Duplicate parameters/kwargs and closing FD_BASE descriptors must be rejected.
+    assert!(sh.eval_line("def dup(x, x) { return x }", false).is_err());
+    assert!(sh
+        .eval_line("def f(x) { return x }; f(1, x=2)", false)
+        .is_err());
+    assert!(sh
+        .eval_line("echo(\"a\", output=\"text\", output=\"stream\")", false)
+        .is_err());
+    assert!(sh.eval_line("close(4294967296)", false).is_err());
 }

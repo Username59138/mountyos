@@ -547,6 +547,9 @@ impl<H: Host> Shell<H> {
             if !func.params.iter().any(|p| p == k) {
                 return Err(format!("{name}() got unexpected keyword argument '{k}'"));
             }
+            if frame.contains_key(k) {
+                return Err(format!("{name}() got multiple values for argument '{k}'"));
+            }
             frame.insert(k.clone(), v.clone());
         }
         for param in &func.params {

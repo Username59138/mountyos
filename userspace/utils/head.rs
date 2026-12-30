@@ -10,19 +10,8 @@ use libmounty::{
     sys,
 };
 
-fn parse_usize(s: &str) -> Option<usize> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut val = 0usize;
-    for b in s.bytes() {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add((b - b'0') as usize)?;
-    }
-    Some(val)
-}
+const USAGE: &str =
+    "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")";
 
 fn head_fd(fd: &Fd, stdout: &Fd, limit: usize) -> Result<(), isize> {
     if limit == 0 {
@@ -61,23 +50,30 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     };
     let mut limit = 10usize;
     if let Some(arg) = args.next() {
-        if arg == "-n" {
-            let Some(num) = args.next().and_then(parse_usize) else {
-                let _ = writeln!(stdout, "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")");
-                sys::exit(2);
-            };
-            limit = num;
-            if args.next().is_some() {
-                let _ = writeln!(stdout, "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")");
-                sys::exit(2);
+        let parsed = if arg == "-n" {
+            args.next().and_then(|s| s.parse::<usize>().ok())
+        } else if let Some(rest) = arg.strip_prefix("-n") {
+            if rest.is_empty() {
+                None
+            } else {
+                rest.parse::<usize>().ok()
             }
         } else {
-            let _ = writeln!(
-                stdout,
-                "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")"
-            );
+            None
+        };
+        let Some(num) = parsed else {
+            let _ = writeln!(stdout, "{USAGE}");
+            sys::exit(2);
+        };
+        limit = num;
+        if args.next().is_some() {
+            let _ = writeln!(stdout, "{USAGE}");
             sys::exit(2);
         }
+    }
+
+    if limit == 0 {
+        sys::exit(0);
     }
 
     match io::open_stdin().and_then(|fd| head_fd(&fd, &stdout, limit)) {

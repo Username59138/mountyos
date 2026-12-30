@@ -25,10 +25,18 @@ pub struct ParseError {
 }
 
 fn valid_abs(path: &str) -> bool {
-    if !path.starts_with('/') || path.contains('\0') {
+    if path == "/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('\0') {
         return false;
     }
-    !path.split('/').any(|s| s == "." || s == "..")
+    !rest
+        .split('/')
+        .any(|s| s.is_empty() || s == "." || s == "..")
 }
 
 fn parse_mode(tok: &str) -> Option<MountMode> {
@@ -118,6 +126,7 @@ mkdir /users/{name}
 mkdir /tmp
 mkdir /proc
 mkdir /srv
+mkdir /ns
 mkdir /io
 mount /apps /apps read
 mount /users/{name} /users/{name} write
@@ -125,6 +134,7 @@ mount /users/{name}/mount /users/{name}/mount read
 mount /proc/sys /proc/sys read
 mount /srv/log /srv/log write
 mount /srv/tuid /srv/tuid write
+mount /ns /ns write
 mount /io/stdin /io/stdin read
 mount /io/stdout /io/stdout write
 "

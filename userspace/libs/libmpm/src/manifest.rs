@@ -146,10 +146,18 @@ fn valid_entry(entry: &str) -> bool {
 }
 
 fn valid_abs_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.contains('\0') {
+    if path == "/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('\0') {
         return false;
     }
-    !path.split('/').any(|seg| seg == "." || seg == "..")
+    !rest
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 fn parse_mode(tok: &str) -> Option<MountMode> {

@@ -22,7 +22,7 @@ impl HostPager {
     }
 }
 
-impl Pager for HostPager {
+unsafe impl Pager for HostPager {
     fn map(&self, len: usize) -> *mut u8 {
         let size = len.next_multiple_of(4096);
         let layout = Layout::from_size_align(size, 4096).unwrap();

@@ -265,8 +265,10 @@ impl<H: Host> Shell<H> {
                 let [Value::Int(id)] = args else {
                     return Err(String::from("close() expects an integer namespace ID"));
                 };
-                if *id <= 0 {
-                    return Err(String::from("close() expects a positive namespace ID"));
+                if *id <= 0 || (*id as u64) >= (1u64 << 32) {
+                    return Err(String::from(
+                        "close() expects a valid positive namespace ID",
+                    ));
                 }
                 self.host.close(*id as u64)?;
                 Value::None

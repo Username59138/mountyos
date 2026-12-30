@@ -125,6 +125,9 @@ impl Host for OsHost {
     }
 
     fn close(&mut self, id: u64) -> Result<(), String> {
+        if id == 0 || id >= abi::FD_BASE {
+            return Err(String::from("close: invalid namespace ID"));
+        }
         sys::close(id).map_err(|e| fmt_err("close", e))
     }
 
@@ -132,15 +135,15 @@ impl Host for OsHost {
         let pids = self.ls("/proc/sys")?;
         let mut out = String::new();
         for pid in pids {
-            let status = self
-                .read_file(&format!("/proc/sys/{pid}/status"))
-                .unwrap_or_default();
-            let mem = self
-                .read_file(&format!("/proc/sys/{pid}/memory"))
-                .unwrap_or_default();
-            let prio = self
-                .read_file(&format!("/proc/sys/{pid}/priority"))
-                .unwrap_or_default();
+            let Ok(status) = self.read_file(&format!("/proc/sys/{pid}/status")) else {
+                continue;
+            };
+            let Ok(mem) = self.read_file(&format!("/proc/sys/{pid}/memory")) else {
+                continue;
+            };
+            let Ok(prio) = self.read_file(&format!("/proc/sys/{pid}/priority")) else {
+                continue;
+            };
             let parent = status
                 .lines()
                 .find_map(|l| l.strip_prefix("parent "))
@@ -210,6 +213,8 @@ impl Host for OsHost {
 }
 
 const MAX_HISTORY: usize = 32;
+const MAX_LINE_LEN: usize = 4096;
+const MAX_PENDING_LEN: usize = 16 * 1024;
 
 fn read_byte(stdin: &Fd) -> Option<u8> {
     let mut byte = [0u8; 1];
@@ -309,23 +314,32 @@ fn read_key(stdin: &Fd, prev_cr: &mut bool) -> Option<Key> {
                 b'[' => {
                     let mut seq = [0u8; 8];
                     let mut len = 0usize;
-                    while len < seq.len() {
+                    let mut overflow = false;
+                    for _ in 0..64 {
                         let c = read_byte(stdin)?;
-                        seq[len] = c;
-                        len += 1;
+                        if len < seq.len() {
+                            seq[len] = c;
+                            len += 1;
+                        } else {
+                            overflow = true;
+                        }
                         if (0x40..=0x7e).contains(&c) {
                             break;
                         }
                     }
-                    match &seq[..len] {
-                        b"A" => Key::Up,
-                        b"B" => Key::Down,
-                        b"C" => Key::Right,
-                        b"D" => Key::Left,
-                        b"H" | b"1~" => Key::Home,
-                        b"F" | b"4~" => Key::End,
-                        b"3~" => Key::Delete,
-                        _ => Key::Ignore,
+                    if overflow {
+                        Key::Ignore
+                    } else {
+                        match &seq[..len] {
+                            b"A" => Key::Up,
+                            b"B" => Key::Down,
+                            b"C" => Key::Right,
+                            b"D" => Key::Left,
+                            b"H" | b"1~" => Key::Home,
+                            b"F" | b"4~" => Key::End,
+                            b"3~" => Key::Delete,
+                            _ => Key::Ignore,
+                        }
                     }
                 }
                 b'O' => match read_byte(stdin)? {
@@ -459,6 +473,9 @@ fn read_line(
                 }
             }
             Key::Char(b) => {
+                if buf.len() >= MAX_LINE_LEN {
+                    continue;
+                }
                 if cursor == buf.len() {
                     buf.push(b);
                     cursor += 1;
@@ -507,7 +524,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
 
     let mut shell = Shell::new(OsHost::new(stdout));
     if let Some(dir) = &start_cwd {
-        if sys::stat(dir).is_ok() {
+        if sys::stat(dir).is_ok_and(|st| st.kind == abi::DIR) {
             shell.set_home_and_cwd(dir);
         }
     }
@@ -543,6 +560,13 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
             ReadStatus::Line => (),
         }
         if line.is_empty() && pending.is_empty() {
+            continue;
+        }
+        if pending.len() + line.len() + 1 > MAX_PENDING_LEN {
+            pending.clear();
+            shell
+                .host
+                .write_out("error: input exceeds maximum length\n");
             continue;
         }
         if !pending.is_empty() {

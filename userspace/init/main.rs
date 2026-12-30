@@ -20,6 +20,9 @@ const LOGIN_APP: &str = "/apps/login";
 const SHELL_APP: &str = "/apps/sh";
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
@@ -37,10 +40,14 @@ fn count_adopted_orphans(ignored: &[Option<u64>]) -> usize {
     let Ok(dir) = Fd::open("/proc/sys", false) else {
         return 0;
     };
-    let mut listing = [0u8; 512];
-    let Ok(n) = dir.read(&mut listing) else {
-        return 0;
-    };
+    let mut listing = [0u8; 2048];
+    let mut n = 0usize;
+    while n < listing.len() {
+        match dir.read(&mut listing[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
     let mut orphans = 0usize;
     for raw in listing[..n].split(|&b| b == 0) {
         if raw.is_empty() || raw == b"1" || is_ignored_pid(raw, ignored) {
@@ -88,7 +95,14 @@ fn wait_retry(stdout: &mut Fd, stdin: &Fd, msg: &str) {
     let _ = writeln!(stdout, "[init] {msg}");
     let _ = writeln!(stdout, "[init] press any key to retry");
     let mut b = [0u8; 1];
-    let _ = stdin.read(&mut b);
+    if stdin.read(&mut b) != Ok(1) {
+        sys::exit(5);
+    }
+}
+
+fn pid_alive(pid: u64) -> bool {
+    let mut proc_path = PathBuf::<64>::new();
+    write!(proc_path, "/proc/sys/{pid}").is_ok() && sys::stat(proc_path.as_str()).is_ok()
 }
 
 fn start_daemon(stdout: &mut Fd, app: &str, name: &str, srv_path: &str) -> Option<u64> {
@@ -100,22 +114,33 @@ fn start_daemon(stdout: &mut Fd, app: &str, name: &str, srv_path: &str) -> Optio
         let _ = writeln!(stdout, "[init] failed to start {app}");
         return None;
     };
-    let mut proc_path = PathBuf::<64>::new();
-    let _ = write!(proc_path, "/proc/sys/{pid}");
     for _ in 0..512 {
         if sys::stat(srv_path).is_ok() {
             let _ = writeln!(stdout, "[ok] init: {name} serving {srv_path}");
             return Some(pid);
         }
-        if sys::stat(proc_path.as_str()).is_err() {
-            break;
+        if !pid_alive(pid) {
+            let _ = writeln!(
+                stdout,
+                "[init] {app} (pid {pid}) exited before publishing {srv_path}"
+            );
+            return None;
         }
     }
     let _ = writeln!(
         stdout,
         "[init] {app} (pid {pid}) did not publish {srv_path}"
     );
-    Some(pid)
+    pid_alive(pid).then_some(pid)
+}
+
+fn ensure_daemons(stdout: &mut Fd, daemons: &mut [Option<u64>; 2]) {
+    let specs = [(LOGD_APP, "logd", LOG_SRV), (TUIDD_APP, "tuidd", TUID_SRV)];
+    for (slot, (app, name, srv_path)) in daemons.iter_mut().zip(specs) {
+        if !slot.is_some_and(pid_alive) {
+            *slot = start_daemon(stdout, app, name, srv_path);
+        }
+    }
 }
 
 fn run_session(stdout: &mut Fd, stdin: &Fd, app: &str, daemons: &[Option<u64>]) {
@@ -198,19 +223,22 @@ pub extern "C" fn _start() -> ! {
         }
     }
     let tuidd_pid = start_daemon(&mut stdout, TUIDD_APP, "tuidd", TUID_SRV);
-    let daemons = [logd_pid, tuidd_pid];
+    let mut daemons = [logd_pid, tuidd_pid];
     let _ = writeln!(stdout);
     let _ = writeln!(stdout, "MOUNTY_BOOT_OK");
 
     let mut scratch = [0u8; 64];
     loop {
+        ensure_daemons(&mut stdout, &mut daemons);
         if sys::stat(LOGIN_APP).is_ok() {
             run_session(&mut stdout, &stdin, LOGIN_APP, &daemons);
         } else if sys::stat(SHELL_APP).is_ok() {
             run_session(&mut stdout, &stdin, SHELL_APP, &daemons);
         } else {
             // No login or shell installed: sleep on console input while PID 1 stays alive.
-            let _ = stdin.read(&mut scratch);
+            if stdin.read(&mut scratch).is_err() {
+                sys::exit(5);
+            }
             let _ = count_adopted_orphans(&daemons);
         }
     }

@@ -131,6 +131,23 @@ fn rejects_missing_binary_and_manifest_path_traversal() {
         resolve(&mut probe, "/apps/missing", &["/apps"]),
         Err(Error::NotFound)
     );
+    assert_eq!(resolve(&mut probe, ".", &["/apps"]), Err(Error::NotFound));
+    assert_eq!(resolve(&mut probe, "..", &["/apps"]), Err(Error::NotFound));
+
+    // Oversized manifests (> 512 bytes) must be rejected instead of silently truncated.
+    probe.dirs.insert("/apps/huge".into());
+    probe.dirs.insert("/apps/huge/base".into());
+    probe
+        .files
+        .insert("/apps/huge/base/main".into(), "ELF".into());
+    probe.files.insert(
+        "/apps/huge/base/manifest".into(),
+        format!("{}entry main\n", "#".repeat(512)),
+    );
+    assert_eq!(
+        resolve(&mut probe, "/apps/huge", &["/apps"]),
+        Err(Error::InvalidManifest)
+    );
 }
 
 #[test]

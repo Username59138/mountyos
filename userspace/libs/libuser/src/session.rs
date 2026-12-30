@@ -18,22 +18,44 @@ use libmounty::{
     sys, MountMode,
 };
 use libmpm::{
-    resolve::{resolve, OsProbe, Resolved},
-    run::read_fd_all,
+    resolve::{resolve, Kind, Probe, Resolved},
+    run::{read_fd_all, read_fd_limit},
 };
 
 pub const LOG_SRV: &str = "/srv/log";
+const CONFIG_READ_LIMIT: usize = 64 * 1024;
 
 pub fn read_file_text(path: &str) -> Result<String, isize> {
     let fd = Fd::open(path, false)?;
-    let raw = read_fd_all(&fd)?;
+    let raw = read_fd_limit(&fd, CONFIG_READ_LIMIT)?;
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 pub fn write_file_text(path: &str, text: &str) -> Result<(), isize> {
+    let prev = read_file_text(path).ok();
+    // When the replacement is at least as long as the existing file, overwrite
+    // in place so concurrent readers never observe a transient ENOENT window.
+    if let Some(ref old) = prev {
+        if text.len() >= old.len() {
+            if let Ok(fd) = Fd::open(path, false) {
+                if fd.write_all(text.as_bytes()).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let _ = sys::remove(path);
-    let fd = Fd::open(path, true)?;
-    fd.write_all(text.as_bytes())
+    let write_res = Fd::open(path, true).and_then(|fd| fd.write_all(text.as_bytes()));
+    if let Err(err) = write_res {
+        if let Some(old) = prev {
+            let _ = sys::remove(path);
+            if let Ok(fd) = Fd::open(path, true) {
+                let _ = fd.write_all(old.as_bytes());
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Read `/cfg/passwd` strictly without creating directories or files.
@@ -43,12 +65,13 @@ pub fn read_passwd() -> Result<String, isize> {
 }
 
 /// Bootstrap `/cfg`, `/orig`, and `/cfg/passwd` (for `login` and `tuidd` only).
+/// Never overwrites an existing `/cfg/passwd` file.
 pub fn init_passwd() -> Result<String, isize> {
     let _ = ensure_dir("/cfg");
     let _ = ensure_dir(ORIG_HOME);
     match read_file_text(PASSWD_PATH) {
-        Ok(text) if !text.trim().is_empty() => Ok(text),
-        Ok(_) | Err(abi::ENOENT) => {
+        Ok(text) => Ok(text),
+        Err(abi::ENOENT) => {
             write_file_text(PASSWD_PATH, DEFAULT_PASSWD)?;
             Ok(String::from(DEFAULT_PASSWD))
         }
@@ -56,9 +79,12 @@ pub fn init_passwd() -> Result<String, isize> {
     }
 }
 
-/// Overwrite a heap `String`'s backing bytes with zeros before freeing.
+/// Overwrite a heap `String`'s entire backing allocation (including spare capacity)
+/// with zeros before freeing.
 pub fn zeroize_string(s: &mut String) {
     let mut bytes = core::mem::take(s).into_bytes();
+    let cap = bytes.capacity();
+    bytes.resize(cap, 0);
     zeroize_bytes(&mut bytes);
 }
 
@@ -205,7 +231,7 @@ fn skip_escape_seq(stdin: &Fd) {
     }
     match b[0] {
         b'[' => {
-            for _ in 0..8 {
+            for _ in 0..64 {
                 if stdin.read(&mut b) != Ok(1) {
                     break;
                 }
@@ -270,6 +296,20 @@ pub const fn password_indicator_cancel(len: usize) -> &'static [u8] {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadEvent {
+    Line(String),
+    Cancel,
+    Eof,
+}
+
+fn zeroize_vec_full(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    buf.resize(cap, 0);
+    zeroize_bytes(buf);
+    buf.clear();
+}
+
 /// Stateful interactive line reader that preserves CR/LF handling across
 /// consecutive prompts (e.g. `login:` followed by `password:`).
 pub struct LineReader<'a> {
@@ -287,10 +327,16 @@ impl<'a> LineReader<'a> {
 
     /// Read one line with Backspace editing, password parity feedback
     /// (`echo = false`: empty for 0 chars, `*` for odd, `#` for even, `-` on Enter),
-    /// and ANSI CSI/SS3 escape sequence skipping.
-    pub fn read_line(&mut self, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
+    /// and ANSI CSI/SS3 escape sequence skipping, distinguishing Cancel from EOF.
+    pub fn read_event(&mut self, stdout: &mut Fd, prompt: &str, echo: bool) -> ReadEvent {
         let _ = stdout.write_all(prompt.as_bytes());
-        let mut buf: Vec<u8> = Vec::new();
+        // Pre-allocate full password buffer so pushing never reallocates and leaves
+        // unzeroized password prefixes in freed heap blocks.
+        let mut buf: Vec<u8> = if echo {
+            Vec::new()
+        } else {
+            Vec::with_capacity(MAX_PASSWORD_LEN)
+        };
         let mut byte = [0u8; 1];
         loop {
             match self.stdin.read(&mut byte) {
@@ -308,7 +354,14 @@ impl<'a> LineReader<'a> {
                             } else {
                                 let _ = stdout.write_all(password_indicator_finish(buf.len()));
                             }
-                            return Some(String::from_utf8(buf).unwrap_or_default());
+                            return match String::from_utf8(buf) {
+                                Ok(s) => ReadEvent::Line(s),
+                                Err(err) => {
+                                    let mut raw = err.into_bytes();
+                                    zeroize_vec_full(&mut raw);
+                                    ReadEvent::Line(String::new())
+                                }
+                            };
                         }
                         3 => {
                             if echo {
@@ -316,16 +369,21 @@ impl<'a> LineReader<'a> {
                             } else {
                                 let _ = stdout.write_all(password_indicator_cancel(buf.len()));
                             }
-                            zeroize_bytes(&mut buf);
-                            return None;
+                            zeroize_vec_full(&mut buf);
+                            return ReadEvent::Cancel;
                         }
                         4 if buf.is_empty() => {
                             let _ = stdout.write_all(b"\n");
-                            return None;
+                            zeroize_vec_full(&mut buf);
+                            return ReadEvent::Cancel;
                         }
                         8 | 127 => {
                             let prev = buf.len();
-                            if buf.pop().is_some() {
+                            if prev > 0 {
+                                if !echo {
+                                    zeroize_bytes(&mut buf[prev - 1..prev]);
+                                }
+                                buf.pop();
                                 if echo {
                                     let _ = stdout.write_all(b"\x08 \x08");
                                 } else {
@@ -351,10 +409,17 @@ impl<'a> LineReader<'a> {
                     }
                 }
                 _ => {
-                    zeroize_bytes(&mut buf);
-                    return None;
+                    zeroize_vec_full(&mut buf);
+                    return ReadEvent::Eof;
                 }
             }
+        }
+    }
+
+    pub fn read_line(&mut self, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
+        match self.read_event(stdout, prompt, echo) {
+            ReadEvent::Line(s) => Some(s),
+            ReadEvent::Cancel | ReadEvent::Eof => None,
         }
     }
 }
@@ -404,22 +469,84 @@ pub fn spawn_shell(ns: &Ns, user: &str, home: &str) -> Result<u64, String> {
         .map_err(|e| format!("spawn /apps/sh: {} ({e})", io::err_name(e)))
 }
 
-/// Resolve `cmd` (app directory, short name in `/apps`, or direct binary) and spawn in `ns`.
-pub fn spawn_command(ns: &Ns, cmd: &str, args_raw: &[u8]) -> Result<u64, String> {
-    let resolved = resolve(&mut OsProbe, cmd, &["/apps"])
-        .map_err(|err| format!("resolve '{cmd}': {err:?}"))?;
-    match &resolved {
-        Resolved::App { base_dir, .. } => {
-            let self_dir = format!("/ns/{}/self", ns.id());
-            let _ = ensure_dir(&self_dir);
-            let _ = ns.unmount("/self/base");
-            let _ = ns.mount(base_dir, "/self/base", MountMode::Read);
+struct NsProbe {
+    ns_id: u64,
+}
+
+impl NsProbe {
+    fn scoped_path(&self, path: &str) -> Option<String> {
+        if !path.starts_with('/') || path.contains('\0') {
+            return None;
         }
-        Resolved::File(_) => {
-            let _ = ns.unmount("/self/base");
+        if path != "/"
+            && path[1..]
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        // Prevent portal hopping through `/ns` inside the target namespace.
+        if path == "/ns" || path.starts_with("/ns/") {
+            return None;
+        }
+        if path == "/" {
+            Some(format!("/ns/{}", self.ns_id))
+        } else {
+            Some(format!("/ns/{}{path}", self.ns_id))
         }
     }
-    sys::spawn(resolved.binary(), ns.id(), args_raw)
+}
+
+impl Probe for NsProbe {
+    fn kind(&mut self, path: &str) -> Option<Kind> {
+        let full = self.scoped_path(path)?;
+        let st = sys::stat(&full).ok()?;
+        match st.kind {
+            abi::FILE => Some(Kind::File),
+            abi::DIR => Some(Kind::Dir),
+            _ => None,
+        }
+    }
+
+    fn read_manifest(&mut self, path: &str, out: &mut [u8]) -> Option<usize> {
+        let full = self.scoped_path(path)?;
+        let fd = Fd::open(&full, false).ok()?;
+        let mut total = 0usize;
+        while total < out.len() {
+            match fd.read(&mut out[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => return None,
+            }
+        }
+        Some(total)
+    }
+}
+
+/// Resolve `cmd` strictly inside `ns` (never against the caller's privileged root
+/// namespace) and spawn the resolved binary through `/ns/{id}`.
+pub fn spawn_command(ns: &Ns, user: &str, cmd: &str, args_raw: &[u8]) -> Result<u64, String> {
+    let mut probe = NsProbe { ns_id: ns.id() };
+    let resolved =
+        resolve(&mut probe, cmd, &["/apps"]).map_err(|err| format!("resolve '{cmd}': {err:?}"))?;
+    let _ = ns.unmount("/self/base");
+    if let Resolved::App { base_dir, .. } = &resolved {
+        // Only mount `/self/base` from the launcher's namespace when `user` is `orig`
+        // or `base_dir` is a canonical system app under `/apps/` already verified inside `ns`.
+        let safe_system_app = base_dir.starts_with("/apps/")
+            && !base_dir[1..]
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+        if user == ORIG_USER || safe_system_app {
+            let self_dir = format!("/ns/{}/self", ns.id());
+            let _ = ensure_dir(&self_dir);
+            let _ = ns.mount(base_dir, "/self/base", MountMode::Read);
+        }
+    }
+    let scoped_bin = probe
+        .scoped_path(resolved.binary())
+        .ok_or_else(|| format!("invalid binary path for '{cmd}'"))?;
+    sys::spawn(&scoped_bin, ns.id(), args_raw)
         .map_err(|e| format!("spawn '{cmd}': {} ({e})", io::err_name(e)))
 }
 

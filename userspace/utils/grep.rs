@@ -52,7 +52,7 @@ fn emit_line(
     }
     *matched = true;
     if opts.line_numbers {
-        let _ = write!(stdout, "{lineno}:");
+        write!(stdout, "{lineno}:").map_err(|_| libmounty::abi::EIO)?;
     }
     stdout.write_all(line)?;
     stdout.write_all(b"\n")
@@ -74,17 +74,24 @@ fn grep_fd(
         if n == 0 {
             if line_len > 0 {
                 lineno += 1;
-                emit_line(stdout, lineno, &line[..line_len], opts, needle, matched)?;
+                let end = if line[line_len - 1] == b'\r' {
+                    line_len - 1
+                } else {
+                    line_len
+                };
+                emit_line(stdout, lineno, &line[..end], opts, needle, matched)?;
             }
             return Ok(());
         }
         for &b in &buf[..n] {
-            if b == b'\r' {
-                continue;
-            }
             if b == b'\n' {
                 lineno += 1;
-                emit_line(stdout, lineno, &line[..line_len], opts, needle, matched)?;
+                let end = if line_len > 0 && line[line_len - 1] == b'\r' {
+                    line_len - 1
+                } else {
+                    line_len
+                };
+                emit_line(stdout, lineno, &line[..end], opts, needle, matched)?;
                 line_len = 0;
             } else if line_len < LINE_CAP {
                 line[line_len] = b;
