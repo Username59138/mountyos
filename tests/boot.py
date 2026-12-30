@@ -109,7 +109,7 @@ def main():
                         and sent == "orig_cmds"
                         and data.count("login: ") >= 2
                     ):
-                        for line in [b"bob\n", b"secret\n"]:
+                        for line in [b"bob\n", b"a\x7fsecret\n"]:
                             vm.stdin.write(line)
                             vm.stdin.flush()
                             time.sleep(0.05)
@@ -254,6 +254,10 @@ def main():
             "account:  orig",
             "created user 'bob'",
             "bob\t/users/bob",
+            "password: -\n",
+            "password: *\x08 \x08*\x08#\x08*\x08#\x08*\x08#\x08-\n",
+            "tuid password for orig: -\n",
+            "password for orig: -\n",
             "bob:/users/bob> ",
             "mount /users/bob/mount /users/bob/mount read",
             "open: EACCES (-13)",

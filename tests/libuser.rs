@@ -5,6 +5,7 @@ use libuser::{
         encode_password_hash, find_user, remove_user, upsert_user, valid_username, verify_password,
         DEFAULT_PASSWD,
     },
+    session::{password_indicator, password_indicator_finish, password_indicator_transition},
     sha256::{sha256, to_hex},
     tuid::{encode_exec, encode_su, parse_request, parse_response, TuidReply, TuidReq},
     MountMode,
@@ -127,4 +128,35 @@ fn tuid_protocol_round_trips() {
 
     let huge = "a".repeat(4100);
     assert!(encode_exec("orig", "pw", "echo", &[huge]).is_err());
+}
+
+#[test]
+fn password_parity_indicator_and_transitions() {
+    assert_eq!(password_indicator(0), None);
+    assert_eq!(password_indicator(1), Some(b'*'));
+    assert_eq!(password_indicator(2), Some(b'#'));
+    assert_eq!(password_indicator(3), Some(b'*'));
+    assert_eq!(password_indicator(4), Some(b'#'));
+    assert_eq!(password_indicator(128), Some(b'#'));
+
+    // Typing: 0 -> 1 -> 2 -> 3 -> 4
+    assert_eq!(password_indicator_transition(0, 1), b"*");
+    assert_eq!(password_indicator_transition(1, 2), b"\x08#");
+    assert_eq!(password_indicator_transition(2, 3), b"\x08*");
+    assert_eq!(password_indicator_transition(3, 4), b"\x08#");
+
+    // Backspacing: 4 -> 3 -> 2 -> 1 -> 0
+    assert_eq!(password_indicator_transition(4, 3), b"\x08*");
+    assert_eq!(password_indicator_transition(3, 2), b"\x08#");
+    assert_eq!(password_indicator_transition(2, 1), b"\x08*");
+    assert_eq!(password_indicator_transition(1, 0), b"\x08 \x08");
+
+    // No-op transitions
+    assert_eq!(password_indicator_transition(0, 0), b"");
+    assert_eq!(password_indicator_transition(128, 128), b"");
+
+    // Enter finalization: always ends with neutral '-'
+    assert_eq!(password_indicator_finish(0), b"-\n");
+    assert_eq!(password_indicator_finish(1), b"\x08-\n");
+    assert_eq!(password_indicator_finish(6), b"\x08-\n");
 }

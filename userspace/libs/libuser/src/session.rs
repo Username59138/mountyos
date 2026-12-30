@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! OS helpers for reading/writing `/cfg/passwd`, building user namespaces,
-//! interactive prompts (with silent password entry), `/srv/tuid` calls, and `/srv/log`.
+//! interactive prompts (with single-character parity password feedback),
+//! `/srv/tuid` calls, and `/srv/log`.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -199,7 +200,47 @@ fn skip_escape_seq(stdin: &Fd) {
     }
 }
 
-/// Interactive line prompt supporting Backspace, silent mode (`echo = false`),
+/// Single-character parity indicator for password entry:
+/// empty (`None`) when `len == 0`, `'*'` when odd, `'#'` when even.
+pub const fn password_indicator(len: usize) -> Option<u8> {
+    if len == 0 {
+        None
+    } else if len % 2 == 1 {
+        Some(b'*')
+    } else {
+        Some(b'#')
+    }
+}
+
+/// Terminal bytes needed to update the single-character password indicator
+/// when the buffer length changes from `prev_len` to `new_len`.
+pub const fn password_indicator_transition(prev_len: usize, new_len: usize) -> &'static [u8] {
+    match (password_indicator(prev_len), password_indicator(new_len)) {
+        (None, Some(b'*')) => b"*",
+        (None, Some(b'#')) => b"#",
+        (Some(_), None) => b"\x08 \x08",
+        (Some(a), Some(b)) if a != b => match b {
+            b'*' => b"\x08*",
+            b'#' => b"\x08#",
+            _ => b"",
+        },
+        _ => b"",
+    }
+}
+
+/// Terminal bytes to finalize the password indicator on Enter:
+/// always leaves a neutral `'-'` (even when the password is empty) so neither
+/// length, parity, nor emptiness remains visible on screen.
+pub const fn password_indicator_finish(len: usize) -> &'static [u8] {
+    if len == 0 {
+        b"-\n"
+    } else {
+        b"\x08-\n"
+    }
+}
+
+/// Interactive line prompt supporting Backspace, password parity feedback
+/// (`echo = false`: empty for 0 chars, `*` for odd, `#` for even, replaced by `-` on Enter),
 /// and ignoring ANSI CSI/SS3 arrow/function escape sequences.
 pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
     let _ = stdout.write_all(prompt.as_bytes());
@@ -217,7 +258,11 @@ pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -
                 prev_cr = b == b'\r';
                 match b {
                     b'\r' | b'\n' => {
-                        let _ = stdout.write_all(b"\n");
+                        if echo {
+                            let _ = stdout.write_all(b"\n");
+                        } else {
+                            let _ = stdout.write_all(password_indicator_finish(buf.len()));
+                        }
                         return Some(String::from_utf8_lossy(&buf).into_owned());
                     }
                     3 => {
@@ -229,16 +274,26 @@ pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -
                         return None;
                     }
                     8 | 127 => {
-                        if buf.pop().is_some() && echo {
-                            let _ = stdout.write_all(b"\x08 \x08");
+                        let prev = buf.len();
+                        if buf.pop().is_some() {
+                            if echo {
+                                let _ = stdout.write_all(b"\x08 \x08");
+                            } else {
+                                let _ = stdout
+                                    .write_all(password_indicator_transition(prev, buf.len()));
+                            }
                         }
                     }
                     0x1b => skip_escape_seq(stdin),
                     b' '..=b'~' => {
                         if buf.len() < 128 {
+                            let prev = buf.len();
                             buf.push(b);
                             if echo {
                                 let _ = stdout.write_all(&[b]);
+                            } else {
+                                let _ = stdout
+                                    .write_all(password_indicator_transition(prev, buf.len()));
                             }
                         }
                     }
