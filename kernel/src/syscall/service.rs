@@ -16,6 +16,16 @@ use mounty_abi::syscall::*;
 
 type Reply = RefCell<Option<(isize, Vec<u8>)>>;
 
+const MAX_QUEUE: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenState {
+    None,
+    Opening(u64),
+    Open,
+    Rejected,
+}
+
 #[derive(Default)]
 pub(crate) struct Hub {
     next: u64,
@@ -50,8 +60,14 @@ impl Hub {
         self.ports.retain(|_, p| p.strong_count() != 0);
         self.next = self.next.checked_add(1).ok_or(EMFILE)?;
         ns.serve(path, self.next).map_err(errno)?;
+        let mount = match ns.open(path) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = ns.unmount(path);
+                return Err(errno(err));
+            }
+        };
         let port = Rc::new(Port::default());
-        let mount = ns.open(path).map_err(errno)?;
         self.ports.insert(self.next, Rc::downgrade(&port));
         Ok(Server {
             port,
@@ -68,7 +84,7 @@ impl Hub {
             port: Rc::downgrade(&port),
             object,
             handle,
-            opened: false,
+            state: Rc::new(Cell::new(OpenState::None)),
         })
     }
 }
@@ -87,8 +103,16 @@ impl Port {
         len: usize,
         data: &[u8],
         reply: Option<&Rc<Reply>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut queue = self.queue.borrow_mut();
+        let limit = if op == REQ_CLOSE {
+            MAX_QUEUE + 64
+        } else {
+            MAX_QUEUE
+        };
+        if queue.len() >= limit {
+            return Err(EAGAIN);
+        }
         queue.try_reserve(1).map_err(|_| ENOMEM)?;
         let id = self.ticket()?;
         let mut message = Vec::new();
@@ -105,7 +129,7 @@ impl Port {
             replies.insert(id, Rc::downgrade(reply));
         }
         queue.push_back(message);
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -131,11 +155,16 @@ impl Server {
         if self.mount.service().map_err(errno)?.ok_or(EPIPE)?.2 != Mode::Write {
             return Err(EACCES);
         }
-        if data.len() < 16 {
+        if data.len() < REPLY_HEADER {
             return Err(EINVAL);
         }
         let id = u64::from_le_bytes(data[..8].try_into().unwrap());
-        let status = isize::from_le_bytes(data[8..16].try_into().unwrap());
+        let status = isize::from_le_bytes(data[8..REPLY_HEADER].try_into().unwrap());
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(data.len() - REPLY_HEADER)
+            .map_err(|_| ENOMEM)?;
+        payload.extend_from_slice(&data[REPLY_HEADER..]);
         let reply = self
             .port
             .replies
@@ -143,23 +172,33 @@ impl Server {
             .remove(&id)
             .and_then(|r| r.upgrade())
             .ok_or(ENOENT)?;
-        *reply.borrow_mut() = Some((status, data[16..].to_vec()));
+        *reply.borrow_mut() = Some((status, payload));
         Ok(data.len())
     }
 
-    pub fn backing(&self, len: usize) -> Result<(Rc<Buffer>, Handle)> {
-        if self.mount.service().map_err(errno)?.ok_or(EPIPE)?.2 != Mode::Write {
+    pub fn backing(&self, len: usize, write: bool) -> Result<(Rc<Buffer>, Handle, bool)> {
+        let mode = self.mount.service().map_err(errno)?.ok_or(EPIPE)?.2;
+        if write && mode != Mode::Write {
             return Err(EACCES);
         }
         let mut slot = self.port.buffer.borrow_mut();
+        let mut created = false;
         if slot.is_none() {
+            if mode != Mode::Write {
+                return Err(EACCES);
+            }
             *slot = Some(Buffer::new(len).ok_or(ENOMEM)?);
+            created = true;
         }
         let buf = slot.as_ref().unwrap();
         if buf.len() != len {
             return Err(EINVAL);
         }
-        Ok((buf.clone(), self.mount.clone()))
+        Ok((buf.clone(), self.mount.clone(), created))
+    }
+
+    pub fn rollback_backing(&self) {
+        *self.port.buffer.borrow_mut() = None;
     }
 }
 
@@ -167,7 +206,34 @@ pub(super) struct Client {
     port: Weak<Port>,
     object: u64,
     handle: Handle,
-    opened: bool,
+    state: Rc<Cell<OpenState>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PendingOp {
+    Open { fd: u64 },
+    Read { addr: usize, len: usize },
+    Write { len: usize },
+    Stat { addr: usize },
+}
+
+impl PendingOp {
+    fn code(self) -> u64 {
+        match self {
+            Self::Open { .. } => REQ_OPEN,
+            Self::Read { .. } => REQ_READ,
+            Self::Write { .. } => REQ_WRITE,
+            Self::Stat { .. } => REQ_STAT,
+        }
+    }
+
+    fn req_len(self) -> usize {
+        match self {
+            Self::Open { .. } => 0,
+            Self::Read { len, .. } | Self::Write { len } => len,
+            Self::Stat { .. } => size_of::<Stat>(),
+        }
+    }
 }
 
 impl Client {
@@ -184,23 +250,25 @@ impl Client {
         Ok((buf, self.handle.clone()))
     }
 
-    pub fn request(&self, op: u64, addr: usize, len: usize, data: &[u8]) -> Result<Pending> {
+    pub fn request(&self, op: PendingOp, data: &[u8]) -> Result<Pending> {
         let port = self.port.upgrade().ok_or(EPIPE)?;
         let (_, path, mode) = self.handle.service().map_err(errno)?.ok_or(EPIPE)?;
-        if op == REQ_WRITE && mode != Mode::Write {
+        let code = op.code();
+        if code == REQ_WRITE && mode != Mode::Write {
             return Err(EACCES);
         }
-        let payload = if matches!(op, REQ_OPEN | REQ_STAT) {
+        let payload = if matches!(op, PendingOp::Open { .. } | PendingOp::Stat { .. }) {
             path.as_bytes()
         } else {
             data
         };
         let reply = Rc::new(RefCell::new(None));
-        port.enqueue(op, self.object, mode, len, payload, Some(&reply))?;
+        let req_id = port.enqueue(code, self.object, mode, op.req_len(), payload, Some(&reply))?;
+        if matches!(op, PendingOp::Open { .. }) {
+            self.state.set(OpenState::Opening(req_id));
+        }
         Ok(Pending {
             op,
-            addr,
-            len,
             reply,
             guard: self.handle.clone(),
             port: self.port.clone(),
@@ -210,55 +278,78 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if self.opened {
-            if let Some(port) = self.port.upgrade() {
+        let Some(port) = self.port.upgrade() else {
+            return;
+        };
+        match self.state.get() {
+            OpenState::Open => {
                 let _ = port.enqueue(REQ_CLOSE, self.object, Mode::Read, 0, &[], None);
             }
+            OpenState::Opening(req_id) => {
+                let mut queue = port.queue.borrow_mut();
+                if let Some(pos) = queue.iter().position(|msg| {
+                    msg.len() >= 8 && u64::from_le_bytes(msg[..8].try_into().unwrap()) == req_id
+                }) {
+                    queue.remove(pos);
+                    drop(queue);
+                    port.replies.borrow_mut().remove(&req_id);
+                } else {
+                    drop(queue);
+                    let _ = port.enqueue(REQ_CLOSE, self.object, Mode::Read, 0, &[], None);
+                }
+            }
+            OpenState::None | OpenState::Rejected => (),
         }
     }
 }
 
 pub(super) struct Pending {
-    op: u64,
-    addr: usize,
-    len: usize,
+    op: PendingOp,
     reply: Rc<Reply>,
     guard: Handle,
     port: Weak<Port>,
 }
+
 impl Pending {
     pub fn finish(&self, memory: &mut UserSpace, files: &mut super::Table) -> Option<isize> {
         let access = self.guard.service();
-        let (rc, mut data) = match self.reply.borrow_mut().take() {
-            _ if self.port.strong_count() == 0 => (EPIPE, Vec::new()),
-            _ if access.is_err() => (EACCES, Vec::new()),
-            Some(pair) => pair,
+        let (rc, mut data, server_replied) = match self.reply.borrow_mut().take() {
+            _ if self.port.strong_count() == 0 => (EPIPE, Vec::new(), false),
+            _ if access.is_err() => (EACCES, Vec::new(), false),
+            Some((code, bytes)) => (code, bytes, true),
             None => return None,
         };
         let mode = access.ok().flatten().map(|s| s.2).unwrap_or(Mode::Read);
-        if self.op == REQ_OPEN {
+        if let PendingOp::Open { fd } = self.op {
             if rc == 0 {
-                if let Some(Descriptor::Client(c)) = files.get_mut(self.addr as u64) {
-                    c.opened = true;
-                    return Some(self.addr as isize);
+                if let Some(Descriptor::Client(c)) = files.get_mut(fd) {
+                    c.state.set(OpenState::Open);
+                    return Some(fd as isize);
                 }
             }
-            files.remove(self.addr as u64);
+            if server_replied && rc < 0 {
+                if let Some(Descriptor::Client(c)) = files.get_mut(fd) {
+                    c.state.set(OpenState::Rejected);
+                }
+            }
+            files.remove(fd);
             return Some(if rc < 0 { rc } else { EIO });
         }
         if rc < 0 {
             return Some(rc);
         }
         Some(match self.op {
-            REQ_WRITE if mode != Mode::Write => EACCES,
-            REQ_WRITE if rc as usize <= self.len => rc,
-            REQ_READ if rc as usize == data.len() && data.len() <= self.len => {
-                memory.copy_out(self.addr, &data).map_or(EFAULT, |_| rc)
+            PendingOp::Write { .. } if mode != Mode::Write => EACCES,
+            PendingOp::Write { len } if rc as usize <= len => rc,
+            PendingOp::Read { addr, len } if rc as usize == data.len() && data.len() <= len => {
+                memory.copy_out(addr, &data).map_or(EFAULT, |_| rc)
             }
-            REQ_STAT if rc == 0 && data.len() == 16 && matches!(data[8], FILE | DIR) => {
+            PendingOp::Stat { addr }
+                if rc == 0 && data.len() == size_of::<Stat>() && matches!(data[8], FILE | DIR) =>
+            {
                 data[9] = mode as u8;
                 data[10..].fill(0);
-                memory.copy_out(self.addr, &data).map_or(EFAULT, |_| 0)
+                memory.copy_out(addr, &data).map_or(EFAULT, |_| 0)
             }
             _ => EIO,
         })

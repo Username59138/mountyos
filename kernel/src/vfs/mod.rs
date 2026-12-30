@@ -21,6 +21,8 @@ use ram::Node;
 const MAX_PATH: usize = 1024;
 // Bound recursion when dropping a tree on a 64 KiB kernel stack.
 const MAX_COMPONENTS: usize = 32;
+// Bound per-namespace mount tables against exponential mount amplification.
+const MAX_MOUNTS: usize = 256;
 type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,16 @@ impl Namespace {
     pub fn clone_ns(&self) -> Result<Self> {
         let mut table = BTreeMap::new();
         for (path, grant) in self.mounts.borrow().iter() {
+            if !path.is_empty() {
+                match self.walk(path) {
+                    Ok(found) if found.node.is_some() => (),
+                    Ok(_) | Err(Error::NotFound | Error::NotDir) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if table.len() >= MAX_MOUNTS {
+                return Err(Error::Limit);
+            }
             match grant.derive("", None) {
                 Ok(copy) => {
                     table.insert(path.clone(), copy);
@@ -195,14 +207,33 @@ impl Namespace {
         if source.backend != Backend::Ram && dst.is_empty() {
             return Err(Error::Invalid);
         }
+        let existing = target.mounts.borrow().len();
+        let replacing_root = usize::from(dst.is_empty());
         let mut additions = BTreeMap::new();
+        if existing - replacing_root + 1 > MAX_MOUNTS {
+            return Err(Error::Limit);
+        }
         additions.insert(String::from(dst), source.derive(tail, Some(mode))?);
         for (path, grant) in self.mounts.borrow().iter() {
             if below(path, src) {
+                match self.walk(path) {
+                    Ok(found) if found.node.is_some() => (),
+                    Ok(_) | Err(Error::NotFound | Error::NotDir) => continue,
+                    Err(e) => return Err(e),
+                }
                 let mut name = String::from(dst);
                 name.push_str(&path[src.len()..]);
                 key(&name)?;
-                additions.insert(name, grant.derive("", Some(mode))?);
+                if existing - replacing_root + additions.len() >= MAX_MOUNTS {
+                    return Err(Error::Limit);
+                }
+                match grant.derive("", Some(mode)) {
+                    Ok(copy) => {
+                        additions.insert(name, copy);
+                    }
+                    Err(Error::NotFound) => continue,
+                    Err(e) => return Err(e),
+                }
             }
         }
         if additions
@@ -304,10 +335,19 @@ impl Namespace {
 
     fn install(&self, path: &str, mount: Rc<Mount>) -> Result<()> {
         let path = key(path)?;
-        self.directory(parent(path)?)?;
+        let parent_node = self.walk(parent(path)?)?.node.ok_or(Error::NotFound)?;
+        if parent_node.kind() != Kind::Dir {
+            return Err(Error::NotDir);
+        }
         let (outer, tail) = self.route(path);
-        if outer.backend != Backend::Ram || tail.is_empty() || self.has_mounts(path) {
+        if outer.backend != Backend::Ram {
+            return Err(Error::Access);
+        }
+        if tail.is_empty() || self.has_mounts(path) {
             return Err(Error::Busy);
+        }
+        if self.mounts.borrow().len() >= MAX_MOUNTS {
+            return Err(Error::Limit);
         }
         let found = self.walk(path)?;
         found.writable()?;
@@ -335,6 +375,7 @@ impl Namespace {
         for mounted in self.mounts.borrow().keys() {
             if let Some((dir, name)) = mounted.rsplit_once('/') {
                 if dir == path {
+                    names.try_reserve(1).map_err(|_| Error::NoSpace)?;
                     names.push(name.into());
                 }
             }
@@ -344,6 +385,9 @@ impl Namespace {
         let mut child = String::from(path);
         child.push('/');
         let mut visible = Vec::new();
+        visible
+            .try_reserve(names.len())
+            .map_err(|_| Error::NoSpace)?;
         for name in names {
             child.truncate(path.len() + 1);
             child.push_str(&name);
@@ -393,6 +437,11 @@ pub struct Handle {
 }
 
 impl Handle {
+    fn same_route(&self, route: &[Rc<Mount>]) -> bool {
+        self.route.len() == route.len()
+            && self.route.iter().zip(route).all(|(a, b)| Rc::ptr_eq(a, b))
+    }
+
     fn check(&self) -> Result<(nsfs::View<'_>, Lookup)> {
         if self.wait.is_some() {
             return Err(Error::Access);
@@ -401,13 +450,7 @@ impl Handle {
             .ns
             .locate(key(&self.path)?)
             .map_err(|_| Error::Access)?;
-        if self.route.len() != view.route.len()
-            || !self
-                .route
-                .iter()
-                .zip(&view.route)
-                .all(|(a, b)| Rc::ptr_eq(a, b))
-        {
+        if !self.same_route(&view.route) {
             return Err(Error::Access);
         }
         let found = view.lookup().map_err(|_| Error::Access)?;
@@ -435,13 +478,7 @@ impl Handle {
             .ns
             .locate(key(mount_path)?)
             .map_err(|_| Error::Access)?;
-        if self.route.len() != view.route.len()
-            || !self
-                .route
-                .iter()
-                .zip(&view.route)
-                .all(|(a, b)| Rc::ptr_eq(a, b))
-        {
+        if !self.same_route(&view.route) {
             return Err(Error::Access);
         }
         if view.lookup().map_err(|_| Error::Access)?.node.is_none() || view.grant.is_masked(tail) {
@@ -518,8 +555,11 @@ impl Handle {
         }
         let node = found.node.ok_or(Error::Access)?;
         let n = if node.kind() == Kind::Dir {
+            let entries = Self::readdir_view(&view)?;
+            let total: usize = entries.iter().map(|s| s.len() + 1).sum();
             let mut bytes = Vec::new();
-            for name in self.readdir()? {
+            bytes.try_reserve_exact(total).map_err(|_| Error::NoSpace)?;
+            for name in entries {
                 bytes.extend_from_slice(name.as_bytes());
                 bytes.push(0);
             }
@@ -540,7 +580,10 @@ impl Handle {
         found.writable()?;
         match view.grant.backend {
             Backend::Ram => found.write(self.pos, buf)?,
-            Backend::Proc => procfs::priority(&view.grant, view.tail, buf)?,
+            Backend::Proc => {
+                procfs::priority(&found, view.tail, buf)?;
+                return Ok(buf.len());
+            }
             Backend::Cons => {
                 #[cfg(not(test))]
                 crate::console::write_bytes(buf);
@@ -552,13 +595,17 @@ impl Handle {
         Ok(buf.len())
     }
 
-    pub fn readdir(&self) -> Result<Vec<String>> {
-        let (view, _) = self.check()?;
+    fn readdir_view(view: &nsfs::View<'_>) -> Result<Vec<String>> {
         match view.grant.backend {
-            Backend::Ns => Ok(view.ns.names()),
+            Backend::Ns => view.ns.names(),
             Backend::Service(_) => Err(Error::Access),
             _ => view.ns.list(view.path),
         }
+    }
+
+    pub fn readdir(&self) -> Result<Vec<String>> {
+        let (view, _) = self.check()?;
+        Self::readdir_view(&view)
     }
 }
 

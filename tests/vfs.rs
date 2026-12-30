@@ -578,3 +578,73 @@ fn console_mount_enforces_modes_and_revocation() {
     assert_eq!(stdin.console(), Err(Access));
     assert_eq!(stdout.write(b"no"), Err(Access));
 }
+
+#[test]
+fn revoking_ancestor_dir_invalidates_sparse_upper_layer_grants() {
+    let fs = Namespace::new();
+    fs.create("/d", Dir).unwrap();
+    put(&fs, "/d/f", b"orig");
+
+    let ram = Namespace::new();
+    fs.mount(&ram, "/", "/r", Ram).unwrap();
+    ram.open("/r/d/f").unwrap().write(b"copy").unwrap();
+
+    let b = Namespace::new();
+    ram.mount(&b, "/r/d/f", "/bf", Read).unwrap();
+    assert_eq!(get(&b, "/bf"), b"copy");
+
+    // Hiding or replacing the ancestor directory `/d` in `fs` must also revoke `/bf`.
+    fs.unmount("/d").unwrap();
+    assert_eq!(ram.stat("/r/d/f"), Err(NotFound));
+    assert_eq!(b.stat("/bf"), Err(NotFound));
+}
+
+#[test]
+fn unreachable_nested_mounts_are_not_leaked_on_mount_or_clone() {
+    let fs = Namespace::new();
+    fs.create("/d", Dir).unwrap();
+    fs.create("/d/sub", Dir).unwrap();
+
+    let secret = Namespace::new();
+    put(&secret, "/key", b"top-secret");
+
+    let a = Namespace::new();
+    fs.mount(&a, "/", "/", Write).unwrap();
+    secret.mount(&a, "/key", "/d/sub/key", Read).unwrap();
+    assert_eq!(get(&a, "/d/sub/key"), b"top-secret");
+
+    // Hide `/d` in `fs`: `/d/sub/key` is no longer reachable in `a`.
+    fs.unmount("/d").unwrap();
+    assert_eq!(a.stat("/d/sub/key"), Err(NotFound));
+
+    // Mounting or cloning `a:/` must not copy the unreachable `/d/sub/key` mount.
+    let sandbox = Namespace::new();
+    a.mount(&sandbox, "/", "/box", Ram).unwrap();
+    sandbox.create("/box/d", Dir).unwrap();
+    sandbox.create("/box/d/sub", Dir).unwrap();
+    assert_eq!(sandbox.stat("/box/d/sub/key"), Err(NotFound));
+
+    let cloned = a.clone_ns().unwrap();
+    assert_eq!(cloned.stat("/d/sub/key"), Err(NotFound));
+}
+
+#[test]
+fn mount_table_amplification_is_bounded() {
+    let ns = Namespace::new();
+    let mut hit_limit = false;
+    for i in 0..12 {
+        let dst = format!("/m{i}");
+        match ns.mount(&ns, "/", &dst, Read) {
+            Ok(()) => (),
+            Err(Limit) => {
+                hit_limit = true;
+                break;
+            }
+            Err(other) => panic!("unexpected mount error at step {i}: {other:?}"),
+        }
+    }
+    assert!(
+        hit_limit,
+        "expected mount amplification to hit Error::Limit"
+    );
+}

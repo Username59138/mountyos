@@ -72,6 +72,8 @@ impl Lookup {
         {
             let mut names = Vec::new();
             self.writer.lookup(&self.path, Some(&mut names))?;
+            names.sort_unstable();
+            names.dedup();
             let mut child = self.path.clone();
             for name in names {
                 child.truncate(self.path.len());
@@ -256,10 +258,27 @@ impl Mount {
     }
 
     pub fn lookup(self: &Rc<Self>, path: &str, names: Option<&mut Vec<String>>) -> Result<Lookup> {
-        // Check each delegated root against its original node. An unrelated
-        // new file at the same name must not revive a revoked capability.
+        // Check each delegated root (and every intermediate ancestor directory
+        // along its source path) against its original node so revoking an
+        // ancestor or replacing a file never revives a dependent capability.
         let mut cursor = self;
         while let Some(src) = &cursor.source {
+            if src.grant.source.is_none() && src.path.is_empty() {
+                if !src.grant.live.get() {
+                    return Err(Error::NotFound);
+                }
+                break;
+            }
+            for (i, _) in src.path.match_indices('/') {
+                let dir = src
+                    .grant
+                    .project(&src.path[..i], None)?
+                    .node
+                    .ok_or(Error::NotFound)?;
+                if dir.kind() != Kind::Dir {
+                    return Err(Error::NotFound);
+                }
+            }
             let node = src
                 .grant
                 .project(&src.path, None)?

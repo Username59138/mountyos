@@ -63,26 +63,29 @@ impl Program {
             return Err(LoadError::InvalidFile);
         }
         let mut file = source.open(path)?;
-        let mut bytes = Vec::new();
-        bytes
+        let mut elf_bytes = Vec::new();
+        elf_bytes
             .try_reserve_exact(stat.size)
             .map_err(|_| LoadError::NoMemory)?;
-        bytes.resize(stat.size, 0);
-        if file.read(&mut bytes)? != stat.size {
+        elf_bytes.resize(stat.size, 0);
+        if file.read(&mut elf_bytes)? != stat.size {
             return Err(LoadError::InvalidFile);
         }
-        let image = elf::parse(&bytes).map_err(|error| match error {
+        let image = elf::parse(&elf_bytes).map_err(|error| match error {
             elf::Error::NoMemory => LoadError::NoMemory,
             other => LoadError::Elf(other),
         })?;
         let mut memory = UserSpace::new().ok_or(LoadError::NoMemory)?;
-        let mut bytes = elf::STACK_SIZE;
+        let mut mem_bytes = elf::STACK_SIZE;
+        let entry = image.entry;
         for seg in image.segments {
-            bytes += seg.size;
+            mem_bytes += seg.size;
             memory
                 .map(seg.start, seg.size, seg.data, seg.write, seg.exec)
                 .ok_or(LoadError::NoMemory)?;
         }
+        // Release the ELF file buffer before allocating the user stack pages.
+        drop(elf_bytes);
         memory
             .map(
                 elf::STACK_TOP - elf::STACK_SIZE,
@@ -93,12 +96,12 @@ impl Program {
             )
             .ok_or(LoadError::NoMemory)?;
         // SysV function entry alignment. A return lands at unmapped page zero.
-        let frame = Frame::user(image.entry, elf::STACK_TOP - 8, arg);
+        let frame = Frame::user(entry, elf::STACK_TOP - 8, arg);
         Ok(Self {
             ns,
             memory,
             frame,
-            bytes,
+            bytes: mem_bytes,
         })
     }
 
@@ -121,14 +124,16 @@ pub(crate) struct Task {
 pub(crate) struct Tasks {
     pub hub: syscall::Hub,
     ready: VecDeque<Task>,
+    live: usize,
     next: u64,
 }
 
 impl Tasks {
     fn add(&mut self, program: Program, parent: u64, group: &vfs::Group) -> Result<u64, isize> {
-        // Reserve room for the new task and the running parent before
-        // publishing a PID. Rotation after a successful spawn cannot allocate.
-        self.ready.try_reserve(2).map_err(|_| abi::ENOMEM)?;
+        // Reserve room for every live task (including in-flight tasks on all CPUs)
+        // plus the new task so re-enqueueing in complete_task never allocates.
+        let need = (self.live + 1).saturating_sub(self.ready.len());
+        self.ready.try_reserve(need).map_err(|_| abi::ENOMEM)?;
         let pid = self
             .next
             .checked_add(1)
@@ -138,6 +143,7 @@ impl Tasks {
             .insert(pid, parent, program.bytes)
             .map_err(syscall::errno)?;
         self.next = pid;
+        self.live += 1;
         self.ready.push_back(Task {
             program,
             pid,
@@ -157,6 +163,9 @@ impl Tasks {
         path: &str,
         args: &[u8],
     ) -> Result<u64, isize> {
+        if args.len() > elf::STACK_SIZE - 16 {
+            return Err(abi::EINVAL);
+        }
         let argc = args.iter().filter(|&&b| b == 0).count();
         let mut program = Program::load(source, path, ns, argc as u64).map_err(|e| match e {
             LoadError::Fs(e) => syscall::errno(e),
@@ -286,20 +295,30 @@ fn notify_workers(force_ipi: bool) {
     }
 }
 
-fn finish_stop(run: &mut SharedRun, task: Task, stop: Stop) {
+fn finish_stop(run: &mut SharedRun, task: Task, stop: Stop) -> bool {
     let pid = task.pid;
-    task.group.retire(pid, &stop.reason());
+    let group = task.group.clone();
+    let had_servers = task.files.has_servers();
+    // Reclaim the task's memory and server mounts before allocating exit status.
     drop(task);
+    run.tasks.live = run.tasks.live.saturating_sub(1);
+    group.retire(pid, &stop.reason());
     if pid == 1 {
         run.first = Some(stop);
     }
     if run.record_events {
         run.events.push((pid, stop));
     }
+    had_servers
+}
+
+fn valid_user_frame(frame: &Frame) -> bool {
+    frame.cs == 0x33 && frame.ss == 0x2b && frame.rip < (1 << 47) && frame.rsp < (1 << 47)
 }
 
 fn pick_task(cpu: usize) -> Pick {
     let mut retired = false;
+    let mut force_ipi = false;
     let pick = RUN_LOCK.with(|slot| {
         let Some(run) = slot.0.as_mut() else {
             return Pick::Idle(WAKE_EPOCH.load(Ordering::Acquire));
@@ -311,7 +330,7 @@ fn pick_task(cpu: usize) -> Pick {
                 break;
             };
             let Some(quantum) = task.group.quantum(task.pid) else {
-                finish_stop(run, task, Stop::Removed);
+                force_ipi |= finish_stop(run, task, Stop::Removed);
                 retired = true;
                 checked = 0;
                 total = run.tasks.ready.len();
@@ -327,9 +346,8 @@ fn pick_task(cpu: usize) -> Pick {
                 continue;
             }
             let frame = task.program.frame;
-            if frame.cs != 0x33 || frame.ss != 0x2b || frame.rip >= 1 << 47 || frame.rsp >= 1 << 47
-            {
-                finish_stop(run, task, Stop::InvalidReturn);
+            if !valid_user_frame(&frame) {
+                force_ipi |= finish_stop(run, task, Stop::InvalidReturn);
                 retired = true;
                 checked = 0;
                 total = run.tasks.ready.len();
@@ -358,7 +376,7 @@ fn pick_task(cpu: usize) -> Pick {
         }
     });
     if retired {
-        notify_workers(false);
+        notify_workers(force_ipi);
     }
     pick
 }
@@ -372,6 +390,12 @@ fn run_user_burst(
     preempt_epoch: u64,
 ) -> TrapOutcome {
     loop {
+        if PREEMPT_EPOCH.load(Ordering::Acquire) != preempt_epoch {
+            return TrapOutcome::Preempted { frame, ticks };
+        }
+        if !valid_user_frame(&frame) {
+            return TrapOutcome::Stop(Stop::InvalidReturn);
+        }
         frame.flags = (frame.flags & 0xcd5) | 0x202;
         // SAFETY: private live root owned by this CPU's in-flight slot and
         // canonical lower-half frame. Every trap first restores the kernel CR3.
@@ -398,6 +422,13 @@ fn run_user_burst(
                     }
                 }
             }
+            39 => {
+                // Spurious master 8259 PIC IRQ7: only send EOI if bit 7 is set in ISR.
+                // SAFETY: interrupts are masked on trap return.
+                if unsafe { hal::pic_irq7_in_service() } {
+                    unsafe { hal::timer_eoi() };
+                }
+            }
             apic::VEC_TIMER => {
                 apic::on_timer_irq();
                 ticks += 1;
@@ -408,6 +439,10 @@ fn run_user_burst(
                 if quantum == 0 {
                     return TrapOutcome::Preempted { frame, ticks };
                 }
+            }
+            apic::VEC_IPI_HALT => {
+                apic::eoi();
+                hal::halt();
             }
             apic::VEC_IPI_WAKE => {
                 apic::on_wake_ipi();
@@ -443,14 +478,14 @@ fn complete_task(cpu: usize, outcome: TrapOutcome) {
         run.active -= 1;
         match outcome {
             TrapOutcome::Stop(stop) => {
-                finish_stop(run, task, stop);
+                force_ipi |= finish_stop(run, task, stop);
                 wake = true;
             }
             TrapOutcome::Preempted { frame, ticks } => {
                 task.program.frame = frame;
                 task.ticks = ticks;
                 if task.group.quantum(task.pid).is_none() {
-                    finish_stop(run, task, Stop::Removed);
+                    force_ipi |= finish_stop(run, task, Stop::Removed);
                     wake = true;
                 } else {
                     run.tasks.ready.push_back(task);
@@ -459,12 +494,18 @@ fn complete_task(cpu: usize, outcome: TrapOutcome) {
             TrapOutcome::Syscall { frame, ticks } => {
                 task.program.frame = frame;
                 task.ticks = ticks;
+                if task.group.quantum(task.pid).is_none() {
+                    force_ipi |= finish_stop(run, task, Stop::Removed);
+                    wake = true;
+                    return;
+                }
                 let call = frame.rax;
                 let arg0 = frame.rdi;
                 let removing = call == abi::Call::Remove as u64;
+                let closing_server = call == abi::Call::Close as u64 && task.files.is_server(arg0);
                 let result = syscall::dispatch(&mut task, &mut run.tasks).unwrap_or_else(|e| e);
                 task.program.frame.rax = result as u64;
-                if removing && task.group.quantum(task.pid).is_none() {
+                if task.group.quantum(task.pid).is_none() {
                     finish_stop(run, task, Stop::Removed);
                     wake = true;
                     force_ipi = true;
@@ -474,9 +515,11 @@ fn complete_task(cpu: usize, outcome: TrapOutcome) {
                     run.tasks.ready.push_back(task);
                     let revoking = result == 0
                         && (removing
+                            || call == abi::Call::Mount as u64
                             || call == abi::Call::Unmount as u64
                             || call == abi::Call::Restrict as u64
-                            || (call == abi::Call::Close as u64 && arg0 < abi::FD_BASE));
+                            || (call == abi::Call::Close as u64
+                                && (arg0 < abi::FD_BASE || closing_server)));
                     if revoking {
                         wake = true;
                         force_ipi = true;
@@ -630,8 +673,16 @@ fn ensure_parents(ns: &Namespace, path: &str) {
         if i == 0 {
             continue;
         }
-        match ns.create(&path[..i], Kind::Dir) {
-            Ok(()) | Err(vfs::Error::Exists) => (),
+        let dir = &path[..i];
+        match ns.create(dir, Kind::Dir) {
+            Ok(()) => (),
+            Err(vfs::Error::Exists) => {
+                assert_eq!(
+                    ns.stat(dir).expect("initramfs stat parent").kind,
+                    Kind::Dir,
+                    "initramfs parent {dir} is not a directory"
+                );
+            }
             Err(err) => panic!("initramfs parent {path}: {err:?}"),
         }
     }
@@ -645,7 +696,15 @@ fn unpack_initramfs(ns: &Namespace, archive: &[u8]) -> usize {
         ensure_parents(ns, &entry.path);
         match entry.kind {
             crate::tar::EntryKind::Dir => match ns.create(&entry.path, Kind::Dir) {
-                Ok(()) | Err(vfs::Error::Exists) => (),
+                Ok(()) => (),
+                Err(vfs::Error::Exists) => {
+                    assert_eq!(
+                        ns.stat(&entry.path).expect("initramfs stat dir").kind,
+                        Kind::Dir,
+                        "initramfs dir {} collides with file",
+                        entry.path
+                    );
+                }
                 Err(err) => panic!("initramfs dir {}: {err:?}", entry.path),
             },
             crate::tar::EntryKind::File => {

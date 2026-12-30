@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The scheduler owns membership. Only a group mount grants process access.
-use super::{nsfs, Backend, Error, Kind, Mount, Namespace, Node, Result};
+use super::{mount::Lookup, nsfs, Backend, Error, Kind, Mount, Namespace, Node, Result};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     format,
@@ -50,7 +50,9 @@ impl Group {
 
     pub fn insert(&self, pid: u64, parent: u64, bytes: usize) -> Result<()> {
         let path = format!("/{pid}");
-        if self.mount.lookup(&path, None)?.node.is_some() {
+        if self.state.borrow().live.contains_key(&pid)
+            || self.mount.lookup(&path, None)?.node.is_some()
+        {
             return Err(Error::Exists);
         }
         let status = file(format!("pid {pid}\nparent {parent}\n").as_bytes())?;
@@ -108,15 +110,36 @@ impl Group {
     }
 
     pub fn quantum(&self, pid: u64) -> Option<u8> {
-        let node = self
-            .mount
-            .lookup(&format!("/{pid}/priority"), None)
-            .ok()?
-            .node?;
+        let mut path_buf = [0u8; 32];
+        let path = fmt_priority_path(pid, &mut path_buf);
+        let node = self.mount.lookup(path, None).ok()?.node?;
         let mut value = [0];
-        node.read(0, &mut value).ok()?;
-        Some(value[0] - b'0')
+        if node.read(0, &mut value).ok()? != 1 {
+            return None;
+        }
+        value[0].checked_sub(b'0').filter(|&q| (1..=8).contains(&q))
     }
+}
+
+fn fmt_priority_path(mut pid: u64, buf: &mut [u8; 32]) -> &str {
+    const SUFFIX: &[u8] = b"/priority";
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (pid % 10) as u8;
+        len += 1;
+        pid /= 10;
+        if pid == 0 {
+            break;
+        }
+    }
+    buf[0] = b'/';
+    for i in 0..len {
+        buf[1 + i] = digits[len - 1 - i];
+    }
+    let tail = 1 + len;
+    buf[tail..tail + SUFFIX.len()].copy_from_slice(SUFFIX);
+    core::str::from_utf8(&buf[..tail + SUFFIX.len()]).expect("ASCII priority path")
 }
 
 fn file(bytes: &[u8]) -> Result<Node> {
@@ -175,12 +198,12 @@ pub(super) fn remove(grant: &Mount, tail: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn priority(grant: &Rc<Mount>, tail: &str, data: &[u8]) -> Result<()> {
+pub(super) fn priority(found: &Lookup, tail: &str, data: &[u8]) -> Result<()> {
     if !tail.ends_with("/priority") {
         return Err(Error::Access);
     }
     let [digit @ b'1'..=b'8'] = data.strip_suffix(b"\n").unwrap_or(data) else {
         return Err(Error::Invalid);
     };
-    grant.lookup(tail, None)?.write(0, &[*digit, b'\n'])
+    found.write(0, &[*digit, b'\n'])
 }

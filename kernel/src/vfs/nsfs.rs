@@ -8,6 +8,8 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 
+const MAX_NS: usize = 256;
+
 #[derive(Default)]
 pub(super) struct Directory {
     next: Cell<u64>,
@@ -24,6 +26,9 @@ impl Namespace {
 
     fn register(&self, ns: Self) -> Result<u64> {
         let mut entries = self.controls.entries.borrow_mut();
+        if entries.len() >= MAX_NS {
+            return Err(Error::Limit);
+        }
         entries.try_reserve(1).map_err(|_| Error::NoSpace)?;
         let id = self.controls.next.get() + 1;
         if id >= mounty_abi::syscall::FD_BASE {
@@ -62,16 +67,17 @@ impl Namespace {
         })
     }
 
-    pub(super) fn names(&self) -> Vec<String> {
-        let mut names: Vec<_> = self
-            .controls
-            .entries
-            .borrow()
-            .iter()
-            .map(|(id, _)| id.to_string())
-            .collect();
-        names.push("self".into());
+    pub(super) fn names(&self) -> Result<Vec<String>> {
+        let entries = self.controls.entries.borrow();
+        let mut names = Vec::new();
         names
+            .try_reserve_exact(entries.len() + 1)
+            .map_err(|_| Error::NoSpace)?;
+        for (id, _) in entries.iter() {
+            names.push(id.to_string());
+        }
+        names.push("self".into());
+        Ok(names)
     }
 
     // Each crossing consumes a component of the already bounded input path.
