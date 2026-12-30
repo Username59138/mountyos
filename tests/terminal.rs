@@ -97,4 +97,9 @@ fn ansi_clear_cursor_motion_and_erase_eol() {
         assert_eq!(cur[y][18..23], plain[y][18..23]);
     }
     assert_ne!(cur[48][18..23], plain[48][18..23]);
+
+    // Private CSI sequences (e.g. cursor hide) must be silently consumed without leaking text.
+    assert_eq!(render("ok\x1b[?25l!"), render("ok!"));
+    // Esc inside an incomplete CSI starts a fresh escape sequence cleanly.
+    assert_eq!(render("old\x1b[1\x1b[2J\x1b[Hnew"), render("new"));
 }

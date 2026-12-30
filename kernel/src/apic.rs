@@ -4,6 +4,7 @@ use crate::{console, hal, mm, sched};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const VEC_TIMER: u64 = 0x40;
+pub const VEC_IPI_HALT: u64 = 0xfc;
 pub const VEC_IPI_WAKE: u64 = 0xfd;
 pub const VEC_IPI_TLB: u64 = 0xfe;
 pub const VEC_SPURIOUS: u64 = 0xff;
@@ -37,7 +38,7 @@ static TLB_IPIS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn reg_ptr(offset: usize) -> *mut u32 {
-    let base = BASE.load(Ordering::Relaxed);
+    let base = BASE.load(Ordering::Acquire);
     debug_assert_ne!(base, 0);
     (base + offset) as *mut u32
 }
@@ -59,14 +60,14 @@ pub fn enabled() -> bool {
 }
 
 pub fn id() -> u32 {
-    if BASE.load(Ordering::Relaxed) == 0 {
+    if BASE.load(Ordering::Acquire) == 0 {
         return 0;
     }
     read(REG_ID) >> 24
 }
 
 pub fn eoi() {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if BASE.load(Ordering::Acquire) != 0 {
         write(REG_EOI, 0);
     }
 }
@@ -117,8 +118,13 @@ fn enable_local() {
 /// Start this CPU's periodic ~100 Hz LAPIC timer using the BSP-calibrated count.
 pub fn start_local_timer() {
     let count = TICKS_PER_10MS.load(Ordering::Acquire);
-    if count == 0 || BASE.load(Ordering::Relaxed) == 0 {
+    if count == 0 || BASE.load(Ordering::Acquire) == 0 {
         return;
+    }
+    // SAFETY: CPL0 MSR read/write ensuring this CPU's LAPIC is globally enabled.
+    let msr = unsafe { hal::read_msr(IA32_APIC_BASE) };
+    if msr & APIC_GLOBAL_ENABLE == 0 {
+        unsafe { hal::write_msr(IA32_APIC_BASE, msr | APIC_GLOBAL_ENABLE) };
     }
     enable_local();
     write(REG_TIMER_DIV, 0x3); // divide by 16
@@ -165,25 +171,36 @@ pub fn init() {
         unsafe { hal::write_msr(IA32_APIC_BASE, msr | APIC_GLOBAL_ENABLE) };
     }
     let phys = (msr & 0x000f_ffff_ffff_f000) as usize;
+    if phys == 0 {
+        println!("[skip] invalid zero LAPIC base address");
+        return;
+    }
     let Some(virt) = mm::map_mmio(phys) else {
         panic!("failed to map LAPIC MMIO");
     };
     BASE.store(virt, Ordering::Release);
     enable_local();
 
+    fn wait_until(mut cond: impl FnMut() -> bool) {
+        loop {
+            // SAFETY: mask IRQs across condition check so wakeup cannot race with `sti; hlt`.
+            let flags = unsafe { hal::irq_save() };
+            if cond() {
+                unsafe { hal::irq_restore(flags) };
+                break;
+            }
+            unsafe { hal::wait_interrupt() };
+        }
+    }
+
     // Calibrate LAPIC timer against 2 PIT ticks (~20 ms) while PIT IRQ0 runs.
     write(REG_TIMER_DIV, 0x3);
     write(REG_LVT_TIMER, LVT_MASKED);
     let t0 = sched::ticks();
-    while sched::ticks() == t0 {
-        // SAFETY: interrupts enabled for PIT tick wakeup.
-        unsafe { hal::wait_interrupt() };
-    }
+    wait_until(|| sched::ticks() != t0);
     let start_tick = sched::ticks();
     write(REG_TIMER_INIT, u32::MAX);
-    while sched::ticks().wrapping_sub(start_tick) < 2 {
-        unsafe { hal::wait_interrupt() };
-    }
+    wait_until(|| sched::ticks().wrapping_sub(start_tick) >= 2);
     let remaining = read(REG_TIMER_CURR);
     write(REG_TIMER_INIT, 0);
     let elapsed = u32::MAX.saturating_sub(remaining);
@@ -193,14 +210,10 @@ pub fn init() {
 
     // Start BSP periodic LAPIC timer and verify both timer IRQs and self-IPI delivery.
     start_local_timer();
-    while TIMER_IRQS.load(Ordering::Relaxed) < 2 {
-        unsafe { hal::wait_interrupt() };
-    }
+    wait_until(|| TIMER_IRQS.load(Ordering::Relaxed) >= 2);
     let bsp_id = id();
     send_ipi(bsp_id, VEC_IPI_WAKE);
-    while WAKE_IPIS.load(Ordering::Relaxed) < 1 {
-        unsafe { hal::wait_interrupt() };
-    }
+    wait_until(|| WAKE_IPIS.load(Ordering::Relaxed) >= 1);
     assert!(WAKE_IPIS.load(Ordering::Relaxed) >= 1);
     let _ = TLB_IPIS.load(Ordering::Relaxed);
 

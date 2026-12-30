@@ -84,6 +84,9 @@ pub(super) fn user_frames() -> usize {
 
 // Each kernel thread gets a dedicated stack bracketed by unmapped guard pages.
 pub fn stack(slot: usize) -> Option<usize> {
+    if slot == 0 {
+        return None;
+    }
     with_space(|vm| {
         let span = (STACK_PAGES + 1) * PAGE;
         let guard = vm
@@ -118,6 +121,6 @@ pub unsafe fn release_stack(top: usize) {
         if vm.stack_floor == vm.slot_end() - PAGE {
             vm.stack_floor = vm.slot_end();
         }
+        let _ = crate::smp::shootdown_tlb();
     });
-    let _ = crate::smp::shootdown_tlb();
 }

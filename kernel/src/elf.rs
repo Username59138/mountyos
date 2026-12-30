@@ -2,7 +2,6 @@
 //! Checked ELF64 parser for static, little-endian x86-64 executables.
 #![forbid(unsafe_code)]
 use alloc::vec::Vec;
-use core::ops::Range;
 
 const PAGE: usize = 4096;
 pub const STACK_TOP: usize = 0x0000_7fff_ffff_f000;
@@ -27,7 +26,6 @@ pub struct Segment<'a> {
     pub data: &'a [u8],
     pub write: bool,
     pub exec: bool,
-    pages: Range<usize>,
 }
 
 #[derive(Debug)]
@@ -103,7 +101,6 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
         if flags & 4 == 0 || (write && exec) {
             return Err(Error::Permissions);
         }
-        let pages = start / PAGE..end.div_ceil(PAGE);
         segments.try_reserve(1).map_err(|_| Error::NoMemory)?;
         valid_entry |= exec && (start..start + filesz).contains(&entry);
         segments.push(Segment {
@@ -112,13 +109,12 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Error> {
             data: bytes,
             write,
             exec,
-            pages,
         });
     }
-    segments.sort_unstable_by_key(|s| s.pages.start);
+    segments.sort_unstable_by_key(|s| s.start / PAGE);
     if segments
         .windows(2)
-        .any(|s| s[0].pages.end > s[1].pages.start)
+        .any(|s| (s[0].start + s[0].size).div_ceil(PAGE) > s[1].start / PAGE)
     {
         return Err(Error::Overlap);
     }

@@ -46,7 +46,7 @@ impl Space {
         // User roots copy the kernel PML4 entry. Keep its child anchored
         // even while the last heap page and kernel stack are unmapped.
         let shared = frames.take().expect("no shared kernel page directory");
-        unsafe { dest.add(slot).write(shared | PRESENT | WRITE) };
+        unsafe { dest.add(slot).write(shared | PRESENT | WRITE | NX) };
         unsafe { hal::activate_root(root) };
         assert_eq!(unsafe { hal::active_root() }, root);
         Self {
@@ -197,7 +197,7 @@ impl Space {
     // First fit in the kernel slot below the stack guards. Mapping state
     // is the allocation map. A freed run moves the search cursor back.
     pub fn heap_pages(&mut self, pages: usize, align: usize) -> Option<usize> {
-        if pages > self.frames.count {
+        if pages == 0 || pages > self.frames.count {
             return None;
         }
         let size = pages.checked_mul(PAGE)?;

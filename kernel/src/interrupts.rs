@@ -167,9 +167,21 @@ extern "C" fn interrupt_dispatch(stack: *mut Frame) -> *mut Frame {
             crate::user::notify_input();
             stack
         }
+        39 => {
+            // Spurious master 8259 PIC IRQ7: only send EOI if bit 7 is set in ISR.
+            // SAFETY: reads master PIC ISR and sends EOI only when in-service.
+            if unsafe { hal::pic_irq7_in_service() } {
+                unsafe { hal::timer_eoi() };
+            }
+            stack
+        }
         crate::apic::VEC_TIMER => {
             crate::apic::on_timer_irq();
             stack
+        }
+        crate::apic::VEC_IPI_HALT => {
+            crate::apic::eoi();
+            hal::halt()
         }
         crate::apic::VEC_IPI_WAKE => {
             crate::apic::on_wake_ipi();

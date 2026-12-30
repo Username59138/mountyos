@@ -126,13 +126,13 @@ int serial_read(void) {
 }
 
 int kbd_read(void) {
-    uint8_t status = inb(KBD_STATUS);
-    if (status == 0xff || !(status & 1)) return -1;
-    if (status & 0x20) {
-        (void)inb(KBD_DATA);
-        return -1;
+    for (unsigned i = 0; i < 16; ++i) {
+        uint8_t status = inb(KBD_STATUS);
+        if (status == 0xff || !(status & 1)) return -1;
+        uint8_t data = inb(KBD_DATA);
+        if (!(status & 0x20)) return data;
     }
-    return inb(KBD_DATA);
+    return -1;
 }
 
 REQUEST(".limine_requests") static volatile struct limine_memmap_request memory_map = {
@@ -149,7 +149,8 @@ size_t memory_info(uintptr_t *offset) {
 }
 
 bool usable_region(size_t index, uintptr_t *start, uintptr_t *length) {
-    if (!memory_map.response || index >= memory_map.response->entry_count)
+    if (!memory_map.response || !memory_map.response->entries
+        || index >= memory_map.response->entry_count)
         return false;
     const struct limine_memmap_entry *entry = memory_map.response->entries[index];
     if (!entry || entry->type != LIMINE_MEMMAP_USABLE) return false;
@@ -177,7 +178,8 @@ void timer_init(void) {
     outb(0x40, divisor >> 8);
     // Enable COM1 received-data interrupt (IRQ4) after draining stale input.
     if (inb(COM1 + 5) != 0xff) {
-        while (inb(COM1 + 5) & 1) (void)inb(COM1);
+        for (unsigned i = 0; i < 256 && (inb(COM1 + 5) & 1); ++i)
+            (void)inb(COM1);
         outb(COM1 + 1, 0x01);
     }
     // Drain stale PS/2 keyboard output before unmasking IRQ1.
@@ -189,6 +191,10 @@ void timer_init(void) {
     outb(0x21, 0xec);
 }
 void timer_eoi(void) { outb(0x20, 0x20); }
+bool pic_irq7_in_service(void) {
+    outb(0x20, 0x0b);
+    return (inb(0x20) & 0x80) != 0;
+}
 
 extern void ap_trampoline(struct limine_smp_info *info);
 

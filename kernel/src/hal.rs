@@ -33,6 +33,7 @@ pub fn initial_image() -> Option<&'static [u8]> {
     if bytes.is_null() || !(64..=isize::MAX as usize).contains(&len) {
         return None;
     }
+    // SAFETY: `boot_module` validated `bytes..bytes+len` as a live Limine module slice.
     Some(unsafe { core::slice::from_raw_parts(bytes, len) })
 }
 
@@ -99,7 +100,9 @@ extern "C" {
         kernel_cr3: usize,
         run_top: usize,
         entry_top: usize,
-        ist_top: usize,
+        ist1_top: usize,
+        ist2_top: usize,
+        ist3_top: usize,
     );
     pub fn smp_start_ap(index: u32, logical_id: u32);
     pub fn syscall_init() -> bool;
@@ -109,6 +112,7 @@ extern "C" {
     pub fn wait_interrupt();
     pub fn timer_init();
     pub fn timer_eoi();
+    pub fn pic_irq7_in_service() -> bool;
     pub fn thread_exit() -> !;
     pub fn fault_address() -> usize;
     pub fn test_breakpoint();

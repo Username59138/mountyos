@@ -18,6 +18,7 @@ enum Esc {
         count: usize,
         cur: u16,
         has_digit: bool,
+        private: bool,
     },
 }
 
@@ -182,6 +183,9 @@ impl Tty {
                 '\n' => self.newline(),
                 '\r' => self.col = 0,
                 '\t' => {
+                    if self.col == self.cols {
+                        self.newline();
+                    }
                     for _ in 0..(4 - self.col % 4) {
                         self.put(' ');
                     }
@@ -190,38 +194,44 @@ impl Tty {
                 c if c.is_control() => (),
                 c => self.put(c),
             },
-            Esc::Esc => {
-                if ch == '[' {
+            Esc::Esc => match ch {
+                '[' => {
                     self.esc = Esc::Csi {
                         params: [0; 2],
                         count: 0,
                         cur: 0,
                         has_digit: false,
+                        private: false,
                     };
-                } else {
-                    self.esc = Esc::Plain;
                 }
-            }
+                '\x1b' => self.esc = Esc::Esc,
+                _ => self.esc = Esc::Plain,
+            },
             Esc::Csi {
                 mut params,
                 mut count,
                 mut cur,
                 mut has_digit,
+                mut private,
             } => match ch {
+                '\x1b' => self.esc = Esc::Esc,
                 '0'..='9' => {
-                    cur = cur
-                        .saturating_mul(10)
-                        .saturating_add((ch as u16) - b'0' as u16);
-                    has_digit = true;
+                    if !private {
+                        cur = cur
+                            .saturating_mul(10)
+                            .saturating_add((ch as u16) - b'0' as u16);
+                        has_digit = true;
+                    }
                     self.esc = Esc::Csi {
                         params,
                         count,
                         cur,
                         has_digit,
+                        private,
                     };
                 }
                 ';' => {
-                    if count < params.len() {
+                    if !private && count < params.len() {
                         params[count] = cur;
                         count += 1;
                     }
@@ -230,15 +240,28 @@ impl Tty {
                         count,
                         cur: 0,
                         has_digit: false,
+                        private,
+                    };
+                }
+                '\x20'..='\x2f' | '\x3c'..='\x3f' => {
+                    private = true;
+                    self.esc = Esc::Csi {
+                        params,
+                        count,
+                        cur,
+                        has_digit,
+                        private,
                     };
                 }
                 '\x40'..='\x7e' => {
-                    if (has_digit || count > 0) && count < params.len() {
+                    if !private && (has_digit || count > 0) && count < params.len() {
                         params[count] = cur;
                         count += 1;
                     }
                     self.esc = Esc::Plain;
-                    self.apply_csi(params, count, ch);
+                    if !private {
+                        self.apply_csi(params, count, ch);
+                    }
                 }
                 _ => self.esc = Esc::Plain,
             },

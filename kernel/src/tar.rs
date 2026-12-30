@@ -121,7 +121,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry<'_>>, Error> {
         if header.iter().all(|&b| b == 0) {
             break;
         }
-        if &header[257..263] != b"ustar\0" && &header[257..263] != b"ustar " {
+        let is_posix_ustar = &header[257..263] == b"ustar\0";
+        if !is_posix_ustar && &header[257..263] != b"ustar " {
             return Err(Error::Format);
         }
         verify_checksum(header)?;
@@ -137,7 +138,12 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry<'_>>, Error> {
             _ => return Err(Error::Unsupported),
         };
         let name = cstr(&header[0..100])?;
-        let prefix = cstr(&header[345..500])?;
+        // Only POSIX USTAR uses bytes 345..500 as a path prefix; old GNU tar stores atime/ctime there.
+        let prefix = if is_posix_ustar {
+            cstr(&header[345..500])?
+        } else {
+            ""
+        };
         let data_start = offset + BLOCK;
         let data_end = data_start.checked_add(size).ok_or(Error::Bounds)?;
         let payload = data.get(data_start..data_end).ok_or(Error::Bounds)?;

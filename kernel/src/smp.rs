@@ -9,7 +9,7 @@ pub const MAX_CPUS: usize = 16;
 
 const AP_RUN_STACK: usize = 16 * 1024;
 const AP_ENTRY_STACK: usize = 16 * 1024;
-const AP_IST_STACK: usize = 8 * 1024;
+const AP_IST_STACK: usize = 16 * 1024;
 
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 static TLB_GEN: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +34,10 @@ pub fn shootdown_tlb() -> u64 {
     let gen = TLB_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let me = hal::cpu_id() as usize;
     if me < MAX_CPUS {
+        if CPU_TLB_GEN[me].load(Ordering::Acquire) + 1 < gen {
+            // SAFETY: flush any prior unflushed shootdown generation on this CPU.
+            unsafe { hal::flush_tlb_all() };
+        }
         CPU_TLB_GEN[me].fetch_max(gen, Ordering::Release);
     }
     if online_cpus() > 1 {
@@ -124,10 +128,14 @@ pub fn init() {
         }
         let run_top = alloc_stack_top(AP_RUN_STACK);
         let entry_top = alloc_stack_top(AP_ENTRY_STACK);
-        let ist_top = alloc_stack_top(AP_IST_STACK);
+        let ist1_top = alloc_stack_top(AP_IST_STACK);
+        let ist2_top = alloc_stack_top(AP_IST_STACK);
+        let ist3_top = alloc_stack_top(AP_IST_STACK);
         // SAFETY: stacks are uniquely owned by `logical` and live forever.
         unsafe {
-            hal::smp_configure_ap(logical, kernel_cr3, run_top, entry_top, ist_top);
+            hal::smp_configure_ap(
+                logical, kernel_cr3, run_top, entry_top, ist1_top, ist2_top, ist3_top,
+            );
             hal::smp_start_ap(idx, logical);
         }
         logical += 1;

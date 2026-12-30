@@ -47,6 +47,7 @@ extern void syscall_entry(void);
 extern void jump_with_stack(uintptr_t stack_top, uint32_t arg, void (*entry)(uint32_t))
     __attribute__((noreturn));
 extern void ap_rust_main(uint32_t cpu_id) __attribute__((noreturn));
+extern uint32_t smp_bsp_lapic_id(void);
 
 static struct cpu_local cpus[MAX_CPUS];
 static struct gate idt[256] __attribute__((aligned(16)));
@@ -54,7 +55,7 @@ static uint8_t bsp_emergency[3][16384] __attribute__((aligned(16)));
 static uint8_t bsp_entry_stack[16384] __attribute__((aligned(16)));
 static uintptr_t ap_run_top[MAX_CPUS];
 static uintptr_t ap_entry_top[MAX_CPUS];
-static uintptr_t ap_ist_top[MAX_CPUS];
+static uintptr_t ap_ist_top[MAX_CPUS][3];
 static uintptr_t smp_kernel_cr3 = 0;
 static volatile bool percpu_ready = false;
 
@@ -127,7 +128,7 @@ void tables_init(void) {
     }
     cpu_init_tables(
         0,
-        0,
+        smp_bsp_lapic_id(),
         (uintptr_t)bsp_entry_stack + sizeof bsp_entry_stack,
         (uintptr_t)bsp_emergency[0] + sizeof bsp_emergency[0],
         (uintptr_t)bsp_emergency[1] + sizeof bsp_emergency[1],
@@ -176,13 +177,22 @@ void test_page_fault(uintptr_t page) {
     (void)*(volatile uint64_t *)page;
 }
 
-// Require four levels and NX for kernel-owned data pages.
+// Require four levels and NX for kernel-owned data pages; enable SMEP/UMIP when available.
 bool paging_prepare(void) {
     uint64_t cr4, cr0;
     uint32_t a, b, c, d;
     __asm__ volatile ("mov %%cr4,%0" : "=r"(cr4));
     if ((cr4 & (1u << 12)) || !__get_cpuid(0x80000001, &a, &b, &c, &d)
         || !(d & (1u << 20))) return false;
+    if (__get_cpuid_max(0, NULL) >= 7 && __get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+        uint64_t extra = 0;
+        if (b & (1u << 7)) extra |= (1ULL << 20);  /* CR4.SMEP */
+        if (c & (1u << 2)) extra |= (1ULL << 11);  /* CR4.UMIP */
+        if (extra) {
+            cr4 |= extra;
+            __asm__ volatile ("mov %0,%%cr4" : : "r"(cr4) : "memory");
+        }
+    }
     __asm__ volatile ("rdmsr" : "=a"(a), "=d"(d) : "c"(0xc0000080u));
     __asm__ volatile ("wrmsr" : : "a"(a | (1u << 11)), "d"(d), "c"(0xc0000080u) : "memory");
     __asm__ volatile ("mov %%cr0,%0" : "=r"(cr0));
@@ -224,13 +234,17 @@ void smp_configure_ap(
     uintptr_t kernel_cr3,
     uintptr_t run_top,
     uintptr_t entry_top,
-    uintptr_t ist_top
+    uintptr_t ist1_top,
+    uintptr_t ist2_top,
+    uintptr_t ist3_top
 ) {
     if (logical_id == 0 || logical_id >= MAX_CPUS) return;
-    smp_kernel_cr3 = kernel_cr3;
+    __atomic_store_n(&smp_kernel_cr3, kernel_cr3, __ATOMIC_RELEASE);
     ap_run_top[logical_id] = run_top;
     ap_entry_top[logical_id] = entry_top;
-    ap_ist_top[logical_id] = ist_top;
+    ap_ist_top[logical_id][0] = ist1_top;
+    ap_ist_top[logical_id][1] = ist2_top;
+    ap_ist_top[logical_id][2] = ist3_top;
 }
 
 void ap_trampoline(struct limine_smp_info *info) {
@@ -240,8 +254,15 @@ void ap_trampoline(struct limine_smp_info *info) {
         for (;;) __asm__ volatile ("cli; hlt");
     }
     /* EFER.NXE and CR0.WP are enabled before loading our NX kernel page tables. */
-    activate_root(smp_kernel_cr3);
-    cpu_init_tables(id, lapic_id, ap_entry_top[id], ap_ist_top[id], ap_ist_top[id], ap_ist_top[id]);
+    activate_root(__atomic_load_n(&smp_kernel_cr3, __ATOMIC_ACQUIRE));
+    cpu_init_tables(
+        id,
+        lapic_id,
+        ap_entry_top[id],
+        ap_ist_top[id][0],
+        ap_ist_top[id][1],
+        ap_ist_top[id][2]
+    );
     if (!syscall_init()) {
         for (;;) __asm__ volatile ("cli; hlt");
     }

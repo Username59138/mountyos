@@ -113,8 +113,10 @@ impl State {
         let slot = (ptr - addr) / stride;
         unsafe {
             let slab = &mut *(addr as *mut Slab);
+            let mask = 1u64 << (slot % 64);
+            assert_eq!(slab.free[slot / 64] & mask, 0, "double heap free");
             let full = slab.free.iter().all(|w| *w == 0);
-            slab.free[slot / 64] |= 1 << (slot % 64);
+            slab.free[slot / 64] |= mask;
             slab.live -= 1;
             if slab.live == 0 {
                 if !full {

@@ -4,7 +4,7 @@ use crate::{display::Tty, hal, hal::Serial, sync::IrqCell};
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 macro_rules! print {
     ($($arg:tt)*) => { $crate::console::print(format_args!($($arg)*)) };
@@ -37,8 +37,11 @@ fn with_tty(f: impl FnOnce(&mut Option<Tty>)) {
     CONSOLE.busy.store(false, Ordering::Release);
 }
 
+static SCREEN_SIZE: AtomicU64 = AtomicU64::new(0);
+
 pub fn init() -> Option<(u32, u32)> {
     let (width, height) = hal::screen_size()?;
+    SCREEN_SIZE.store(((width as u64) << 32) | (height as u64), Ordering::Release);
     with_tty(|tty| {
         let mut t = Tty::new(width, height, false);
         t.enable_cursor();
@@ -84,6 +87,7 @@ fn with_print_lock(f: impl FnOnce()) {
             PRINT_LOCK.store(false, Ordering::Release);
             hal::halt();
         }
+        crate::smp::sync_local_tlb();
         f();
         PRINT_LOCK.store(false, Ordering::Release);
     });
@@ -127,7 +131,15 @@ impl Input {
         }
     }
 
+    fn free_space(&self) -> usize {
+        let used = (self.tail + self.buf.len() - self.head) % self.buf.len();
+        self.buf.len() - 1 - used
+    }
+
     fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.free_space() < bytes.len() {
+            return;
+        }
         for &b in bytes {
             self.push(b);
         }
@@ -229,7 +241,10 @@ static INPUT: IrqCell<Input> = IrqCell::new(Input {
 
 pub fn poll_serial() {
     INPUT.with(|q| {
-        while let Some(byte) = hal::read_byte() {
+        for _ in 0..256 {
+            let Some(byte) = hal::read_byte() else {
+                break;
+            };
             q.push(byte);
         }
     });
@@ -237,7 +252,10 @@ pub fn poll_serial() {
 
 pub fn poll_keyboard() {
     INPUT.with(|q| {
-        while let Some(sc) = hal::read_scancode() {
+        for _ in 0..256 {
+            let Some(sc) = hal::read_scancode() else {
+                break;
+            };
             q.handle_scancode(sc);
         }
     });
@@ -284,9 +302,18 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
         }
         hal::halt();
     }
+    if crate::smp::online_cpus() > 1 {
+        crate::apic::broadcast_ipi(crate::apic::VEC_IPI_HALT);
+    }
     // Avoid the normal console and any lock held at the fault site.
     let _ = writeln!(Serial, "MOUNTY_PANIC: {info}");
-    if let Some((w, h)) = hal::screen_size() {
+    let cached = SCREEN_SIZE.load(Ordering::Acquire);
+    let dims = if cached != 0 {
+        Some(((cached >> 32) as u32, cached as u32))
+    } else {
+        hal::screen_size()
+    };
+    if let Some((w, h)) = dims {
         let mut tty = Tty::new(w, h, true);
         let _ = writeln!(tty, "MountyOS {} / x86_64\n", crate::VERSION);
         tty.status("Reason    ", true);

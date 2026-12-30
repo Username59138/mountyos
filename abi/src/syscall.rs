@@ -65,4 +65,5 @@ pub const REQ_WRITE: u64 = 3;
 pub const REQ_STAT: u64 = 4;
 pub const REQ_CLOSE: u64 = 5;
 pub const REQUEST_HEADER: usize = 40;
+pub const REPLY_HEADER: usize = 16;
 pub const MAX_IO: usize = 4096;

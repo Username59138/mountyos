@@ -72,13 +72,30 @@ interrupt_common:
     /* User traps resume the suspended kernel caller, never the kernel
      * thread switch path. NMI, double fault and machine check stay fatal. */
     testb $3, 144(%rsp)
-    jz .Lkernel
+    jz .Lkernel_check_gs
     cmpq $2, 120(%rsp)
     je .Lkernel
     cmpq $8, 120(%rsp)
     je .Lkernel
     cmpq $18, 120(%rsp)
     jne .Luser_trap
+    jmp .Lkernel
+.Lkernel_check_gs:
+    /* NMI, #DF or #MC can arrive at CPL0 while IA32_GS_BASE is swapped to user (0)
+     * in user_enter or syscall_entry. Ensure kernel GS_BASE (high half) before
+     * calling Rust fatal diagnostics. Vectors 2, 8 and 18 never return. */
+    cmpq $2, 120(%rsp)
+    je .Lensure_kernel_gs
+    cmpq $8, 120(%rsp)
+    je .Lensure_kernel_gs
+    cmpq $18, 120(%rsp)
+    jne .Lkernel
+.Lensure_kernel_gs:
+    movl $0xc0000101, %ecx
+    rdmsr
+    testl $0x80000000, %edx
+    jnz .Lkernel
+    swapgs
 .Lkernel:
     movq %rsp, %rdi
     andq $-16, %rsp

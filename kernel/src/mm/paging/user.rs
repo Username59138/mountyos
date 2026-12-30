@@ -7,6 +7,7 @@ use alloc::{rc::Rc, vec::Vec};
 use core::ptr;
 
 const END: usize = 1 << 47;
+const MAX_REGIONS: usize = 512;
 pub(crate) struct UserSpace {
     root: usize,
     regions: Vec<Region>,
@@ -15,6 +16,9 @@ pub(crate) struct UserSpace {
 impl UserSpace {
     pub fn new() -> Option<Self> {
         with_space(|vm| {
+            if vm.frames.count <= crate::mm::STACK_PAGES {
+                return None;
+            }
             let root = vm.frames.take()?;
             for i in 256..512 {
                 let src = (vm.frames.offset + vm.root + i * 8) as *const usize;
@@ -108,6 +112,9 @@ impl UserSpace {
         if addr < PAGE || end > END {
             return None;
         }
+        if len == 0 {
+            return Some(());
+        }
         with_space(|vm| {
             // Check every page before touching output, including split buffers.
             for page in (addr & !(PAGE - 1)..end).step_by(PAGE) {
@@ -126,15 +133,25 @@ impl UserSpace {
 
     pub fn copy_in(&self, addr: usize, buf: &mut [u8]) -> Option<()> {
         self.transfer(addr, buf.len(), false, |src, offset, n| {
-            // SAFETY: private user frames are disjoint from kernel slices.
-            unsafe { ptr::copy_nonoverlapping(src as *const u8, buf.as_mut_ptr().add(offset), n) };
+            // SAFETY: volatile byte reads remain sound even if another CPU maps
+            // and mutates a shared backing frame in Ring 3 concurrently.
+            for k in 0..n {
+                unsafe {
+                    buf[offset + k] = ptr::read_volatile((src + k) as *const u8);
+                }
+            }
         })
     }
 
     pub fn copy_out(&mut self, addr: usize, buf: &[u8]) -> Option<()> {
         self.transfer(addr, buf.len(), true, |dst, offset, n| {
-            // SAFETY: only validated writable direct-map aliases are used.
-            unsafe { ptr::copy_nonoverlapping(buf.as_ptr().add(offset), dst as *mut u8, n) };
+            // SAFETY: volatile byte writes remain sound even if another CPU maps
+            // and reads a shared backing frame in Ring 3 concurrently.
+            for k in 0..n {
+                unsafe {
+                    ptr::write_volatile((dst + k) as *mut u8, buf[offset + k]);
+                }
+            }
         })
     }
 }
@@ -188,11 +205,18 @@ impl Buffer {
             return None;
         }
         buf.pages.try_reserve_exact(count).ok()?;
-        if count > crate::mm::user_frames() {
+        let ok = with_space(|vm| {
+            if vm.frames.count < count.saturating_add(crate::mm::STACK_PAGES) {
+                return false;
+            }
+            for _ in 0..count {
+                buf.pages
+                    .push(vm.frames.take().expect("free frame count mismatch"));
+            }
+            true
+        });
+        if !ok {
             return None;
-        }
-        for _ in 0..count {
-            buf.pages.push(with_space(|vm| vm.frames.take())?);
         }
         Some(Rc::new(buf))
     }
@@ -264,7 +288,10 @@ impl UserSpace {
         writable: bool,
         backing: Option<(Rc<Buffer>, Handle)>,
     ) -> Option<usize> {
-        if len == 0 || backing.as_ref().is_some_and(|(buf, _)| buf.len() != len) {
+        if len == 0
+            || self.regions.len() >= MAX_REGIONS
+            || backing.as_ref().is_some_and(|(buf, _)| buf.len() != len)
+        {
             return None;
         }
         let pages = len.div_ceil(PAGE);

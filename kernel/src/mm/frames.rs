@@ -17,9 +17,10 @@ fn usable(index: usize) -> Option<Range<usize>> {
     if !unsafe { hal::usable_region(index, &mut base, &mut len) } {
         return None;
     }
-    // Leave the legacy PC low-memory area alone. Only complete pages qualify.
+    // Leave the legacy PC low-memory area alone. Only complete 52-bit-addressable pages qualify.
+    const MAX_PHYS: usize = 0x000f_ffff_ffff_f000;
     let first = base.max(0x10_0000).div_ceil(PAGE);
-    let end = base.checked_add(len)? / PAGE;
+    let end = base.checked_add(len)?.min(MAX_PHYS) / PAGE;
     (first < end).then_some(first..end)
 }
 

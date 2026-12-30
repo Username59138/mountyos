@@ -33,7 +33,15 @@ fn main() {
         .status()
         .expect("could not compile the Ring 3 test image");
     assert!(status.success(), "failed to link the Ring 3 test image");
-    println!("cargo:rerun-if-changed=arch/x86_64");
+    for file in [
+        "arch/x86_64/entry.S",
+        "arch/x86_64/interrupts.S",
+        "arch/x86_64/cpu.c",
+        "arch/x86_64/hal.c",
+        "arch/x86_64/link.ld",
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+    }
     println!("cargo:rerun-if-changed=../build/limine/limine.h");
     println!("cargo:rerun-if-env-changed=CC");
     for name in ["entry.S", "interrupts.S", "cpu.c", "hal.c"] {
