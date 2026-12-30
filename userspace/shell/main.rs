@@ -206,6 +206,7 @@ impl Host for OsHost {
             ns: opts.ns,
             stdin: opts.stdin.as_deref(),
             stdout: opts.stdout.as_deref(),
+            data: libmpm::DataMode::None,
         };
         let res = libmpm::run(path, args, &run_opts)?;
         Ok(ExecResult {

@@ -46,8 +46,8 @@ build/user/liblibmounty.rlib: userspace/libs/libmounty/src/lib.rs userspace/libs
 	    --extern mounty_abi=build/user/libmounty_abi.rlib \
 	    userspace/libs/libmounty/src/lib.rs -o $@
 
-MPM_SRCS := userspace/libs/libmpm/src/lib.rs userspace/libs/libmpm/src/resolve.rs \
-    userspace/libs/libmpm/src/run.rs
+MPM_SRCS := userspace/libs/libmpm/src/lib.rs userspace/libs/libmpm/src/manifest.rs \
+    userspace/libs/libmpm/src/resolve.rs userspace/libs/libmpm/src/run.rs
 
 build/user/liblibmpm_core.rlib: $(MPM_SRCS) build/user/liblibmounty.rlib
 	mkdir -p build/user
@@ -95,13 +95,54 @@ build/logd: userspace/daemons/logd.rs build/user/liblibmounty.rlib abi/user.ld r
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
 	    userspace/daemons/logd.rs -o build/logd
 
-build/initramfs.tar: build/init build/sh build/echo build/logd
+build/mpm: userspace/utils/mpm.rs build/user/liblibmounty.rlib build/user/liblibmpm.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libmpm=build/user/liblibmpm.rlib \
+	    userspace/utils/mpm.rs -o build/mpm
+
+build/cat: userspace/utils/cat.rs build/user/liblibmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    userspace/utils/cat.rs -o build/cat
+
+build/wc: userspace/utils/wc.rs build/user/liblibmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    userspace/utils/wc.rs -o build/wc
+
+build/head: userspace/utils/head.rs build/user/liblibmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    userspace/utils/head.rs -o build/head
+
+build/grep: userspace/utils/grep.rs build/user/liblibmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    userspace/utils/grep.rs -o build/grep
+
+APPS := sh echo logd mpm cat wc head grep
+
+build/initramfs.tar: build/init build/sh build/echo build/logd build/mpm build/cat build/wc build/head build/grep
 	rm -rf build/initramfs
-	mkdir -p build/initramfs/apps/sh/base build/initramfs/apps/echo/base build/initramfs/apps/logd/base
+	mkdir -p build/initramfs
 	cp build/init build/initramfs/init
-	cp build/sh build/initramfs/apps/sh/base/main
-	cp build/echo build/initramfs/apps/echo/base/main
-	cp build/logd build/initramfs/apps/logd/base/main
+	for app in $(APPS); do \
+	    mkdir -p build/initramfs/apps/$$app/base; \
+	    cp build/$$app build/initramfs/apps/$$app/base/main; \
+	    printf 'name %s\nid org.mountyos.%s\nversion 0.0.1\narch x86_64\nentry main\n' "$$app" "$$app" \
+	        > build/initramfs/apps/$$app/base/manifest; \
+	done
 	$(TAR) --format=ustar -cf build/initramfs.tar -C build/initramfs .
 
 image: kernel build/initramfs.tar
@@ -138,7 +179,8 @@ test-exceptions:
 	python3 tests/boot.py build/fault.iso --qemu $(QEMU) --fault
 
 STANDALONE_RS := userspace/init/main.rs $(SHELL_SRCS) userspace/utils/echo.rs \
-    userspace/daemons/logd.rs \
+    userspace/utils/mpm.rs userspace/utils/cat.rs userspace/utils/wc.rs \
+    userspace/utils/head.rs userspace/utils/grep.rs userspace/daemons/logd.rs \
     tests/elf.rs tests/libmounty.rs tests/libmpm.rs tests/ring3.rs tests/shell.rs tests/tar.rs \
     tests/terminal.rs tests/vfs.rs
 

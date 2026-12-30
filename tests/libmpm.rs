@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use libmpm::resolve::{
-    parse_manifest_entry, resolve, resolve_abs_into, Error, Kind, PathBuf, Probe, Resolved,
+use libmpm::{
+    manifest::{Manifest, ResourceRequest},
+    resolve::{
+        parse_manifest_entry, resolve, resolve_abs_into, Error, Kind, PathBuf, Probe, Resolved,
+    },
+    MountMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,5 +126,64 @@ fn rejects_missing_binary_and_manifest_path_traversal() {
     assert_eq!(
         resolve(&mut probe, "/apps/missing", &["/apps"]),
         Err(Error::NotFound)
+    );
+}
+
+#[test]
+fn parses_full_manifest_and_validates_requests() {
+    let text = "\
+# sample app manifest
+name Browser
+id org.mountyos.browser
+version 0.0.1
+arch x86_64
+entry main
+request /srv/log w=1
+optional /srv/notify w=0
+request /tmp ram
+";
+    let m = Manifest::parse(text).unwrap();
+    assert_eq!(m.name, Some("Browser"));
+    assert_eq!(m.id, Some("org.mountyos.browser"));
+    assert_eq!(m.version, Some("0.0.1"));
+    assert_eq!(m.arch, Some("x86_64"));
+    assert_eq!(m.entry, "main");
+    let reqs: Vec<_> = m.requests().collect();
+    assert_eq!(
+        reqs,
+        vec![
+            ResourceRequest {
+                path: "/srv/log",
+                mode: MountMode::Write,
+                optional: false,
+            },
+            ResourceRequest {
+                path: "/srv/notify",
+                mode: MountMode::Read,
+                optional: true,
+            },
+            ResourceRequest {
+                path: "/tmp",
+                mode: MountMode::Ram,
+                optional: false,
+            },
+        ]
+    );
+
+    assert_eq!(
+        Manifest::parse("request relative/path w=0"),
+        Err(Error::InvalidManifest)
+    );
+    assert_eq!(
+        Manifest::parse("request /srv/../cfg w=0"),
+        Err(Error::InvalidManifest)
+    );
+    assert_eq!(
+        Manifest::parse("request /srv/log badmode"),
+        Err(Error::InvalidManifest)
+    );
+    assert_eq!(
+        Manifest::parse("entry ../escape"),
+        Err(Error::InvalidManifest)
     );
 }

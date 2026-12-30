@@ -21,6 +21,16 @@ pub enum OutputMode {
     Both,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataMode<'a> {
+    #[default]
+    None,
+    Direct(&'a str),
+    Temp(&'a str),
+    ReadOnly(&'a str),
+    Empty,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions<'a> {
     pub search_dirs: &'a [&'a str],
@@ -28,6 +38,7 @@ pub struct RunOptions<'a> {
     pub ns: Option<u64>,
     pub stdin: Option<&'a str>,
     pub stdout: Option<&'a str>,
+    pub data: DataMode<'a>,
 }
 
 impl Default for RunOptions<'_> {
@@ -38,6 +49,7 @@ impl Default for RunOptions<'_> {
             ns: None,
             stdin: None,
             stdout: None,
+            data: DataMode::None,
         }
     }
 }
@@ -82,14 +94,47 @@ fn wait_status(pid: u64) -> i64 {
     }
 }
 
-fn prepare_self_base(ns_id: u64, base_dir: &str) {
+fn prepare_self_dir(ns_id: u64) -> Result<(), String> {
     let self_dir = format!("/ns/{ns_id}/self");
     match sys::mkdir(&self_dir) {
-        Ok(()) | Err(abi::EEXIST) => (),
-        Err(_) => return,
+        Ok(()) | Err(abi::EEXIST) => Ok(()),
+        Err(e) => Err(fmt_err("mkdir /self", e)),
+    }
+}
+
+fn prepare_self_base(ns_id: u64, base_dir: &str) {
+    if prepare_self_dir(ns_id).is_err() {
+        return;
     }
     let _ = sys::unmount(ns_id, "/self/base");
     let _ = sys::mount(ns_id, base_dir, "/self/base", MountMode::Read);
+}
+
+fn prepare_self_data(ns_id: u64, data: DataMode<'_>) -> Result<(), String> {
+    match data {
+        DataMode::None => {
+            let _ = sys::unmount(ns_id, "/self/data");
+            Ok(())
+        }
+        DataMode::Empty => {
+            prepare_self_dir(ns_id)?;
+            let _ = sys::unmount(ns_id, "/self/data");
+            let data_dir = format!("/ns/{ns_id}/self/data");
+            match sys::mkdir(&data_dir) {
+                Ok(()) | Err(abi::EEXIST) => Ok(()),
+                Err(e) => Err(fmt_err("mkdir /self/data", e)),
+            }
+        }
+        DataMode::Direct(src) => mount_self_data(ns_id, src, MountMode::Write),
+        DataMode::Temp(src) => mount_self_data(ns_id, src, MountMode::Ram),
+        DataMode::ReadOnly(src) => mount_self_data(ns_id, src, MountMode::Read),
+    }
+}
+
+fn mount_self_data(ns_id: u64, src: &str, mode: MountMode) -> Result<(), String> {
+    prepare_self_dir(ns_id)?;
+    let _ = sys::unmount(ns_id, "/self/data");
+    sys::mount(ns_id, src, "/self/data", mode).map_err(|e| fmt_err("mount /self/data", e))
 }
 
 /// Resolve `target` (direct binary path, `/apps/<Name>`, or short name) and run it.
@@ -138,6 +183,7 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
                 let _ = sys::unmount(target_ns, "/self/base");
             }
         }
+        prepare_self_data(target_ns, opts.data)?;
     }
 
     if let Some(stdin_src) = opts.stdin {
