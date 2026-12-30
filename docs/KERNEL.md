@@ -169,7 +169,7 @@ Small allocations share size-class pages with in-page bitmaps. Large requests us
 
 ### Services
 
-A server registers a fresh path under a writable directory. Clients open paths below the resulting mount. Each service has a growable queue and a server descriptor. `read` on an empty server queue returns `-EAGAIN`. A client waits for its reply while other tasks run. Closing the server endpoint withdraws the mount. Waiting clients receive `-EPIPE` if the server disappears.
+A server registers a fresh path under a writable directory. Clients open paths below the resulting mount. Each service has a growable queue and a server descriptor. `read` on an empty server queue blocks until a request arrives (or the mount is revoked). A client waits for its reply while other tasks run. Closing the server endpoint withdraws the mount. Waiting clients receive `-EPIPE` if the server disappears.
 
 Each server read returns one message. The first 40 bytes contain five little-endian 64-bit fields in order — request ID, operation, open-object ID, effective mode and requested byte count. The remaining bytes hold the relative path for open/stat or the payload for write. The operation numbers are open 1, read 2, write 3, stat 4 and close 5. Close is a one-way notification. Replies contain the request ID, a signed 64-bit result and any read or stat bytes. Open and stat return zero on success. A successful read or write returns the byte count. Client FDs in different processes can share a number while retaining distinct object IDs.
 

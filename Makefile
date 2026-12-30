@@ -39,7 +39,8 @@ build/user/libmounty_abi.rlib: abi/src/lib.rs abi/src/syscall.rs rust-toolchain.
 
 build/user/liblibmounty.rlib: userspace/libs/libmounty/src/lib.rs userspace/libs/libmounty/src/sys.rs \
     userspace/libs/libmounty/src/io.rs userspace/libs/libmounty/src/args.rs \
-    userspace/libs/libmounty/src/heap.rs build/user/libmounty_abi.rlib
+    userspace/libs/libmounty/src/heap.rs userspace/libs/libmounty/src/srv.rs \
+    build/user/libmounty_abi.rlib
 	mkdir -p build/user
 	rustc $(USER_FLAGS) --crate-name libmounty --crate-type rlib \
 	    --extern mounty_abi=build/user/libmounty_abi.rlib \
@@ -87,12 +88,20 @@ build/echo: userspace/utils/echo.rs build/user/liblibmounty.rlib abi/user.ld rus
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
 	    userspace/utils/echo.rs -o build/echo
 
-build/initramfs.tar: build/init build/sh build/echo
+build/logd: userspace/daemons/logd.rs build/user/liblibmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    userspace/daemons/logd.rs -o build/logd
+
+build/initramfs.tar: build/init build/sh build/echo build/logd
 	rm -rf build/initramfs
-	mkdir -p build/initramfs/apps/sh/base build/initramfs/apps/echo/base
+	mkdir -p build/initramfs/apps/sh/base build/initramfs/apps/echo/base build/initramfs/apps/logd/base
 	cp build/init build/initramfs/init
 	cp build/sh build/initramfs/apps/sh/base/main
 	cp build/echo build/initramfs/apps/echo/base/main
+	cp build/logd build/initramfs/apps/logd/base/main
 	$(TAR) --format=ustar -cf build/initramfs.tar -C build/initramfs .
 
 image: kernel build/initramfs.tar
@@ -129,6 +138,7 @@ test-exceptions:
 	python3 tests/boot.py build/fault.iso --qemu $(QEMU) --fault
 
 STANDALONE_RS := userspace/init/main.rs $(SHELL_SRCS) userspace/utils/echo.rs \
+    userspace/daemons/logd.rs \
     tests/elf.rs tests/libmounty.rs tests/libmpm.rs tests/ring3.rs tests/shell.rs tests/tar.rs \
     tests/terminal.rs tests/vfs.rs
 

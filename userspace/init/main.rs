@@ -12,13 +12,19 @@ use libmounty::{
 };
 use libmpm::resolve::{resolve_abs_into, OsProbe, PathBuf};
 
+const LOGD_APP: &str = "/apps/logd";
+const LOG_SRV: &str = "/srv/log";
 const SHELL_APP: &str = "/apps/sh";
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn count_adopted_orphans() -> usize {
+fn count_adopted_orphans(ignore_pid: Option<u64>) -> usize {
+    let mut ignore = PathBuf::<24>::new();
+    if let Some(pid) = ignore_pid {
+        let _ = write!(ignore, "{pid}");
+    }
     let Ok(dir) = Fd::open("/proc/sys", false) else {
         return 0;
     };
@@ -28,7 +34,10 @@ fn count_adopted_orphans() -> usize {
     };
     let mut orphans = 0usize;
     for raw in listing[..n].split(|&b| b == 0) {
-        if raw.is_empty() || raw == b"1" {
+        if raw.is_empty()
+            || raw == b"1"
+            || (!ignore.as_str().is_empty() && raw == ignore.as_str().as_bytes())
+        {
             continue;
         }
         let Ok(pid_str) = core::str::from_utf8(raw) else {
@@ -76,7 +85,37 @@ fn wait_retry(stdout: &mut Fd, stdin: &Fd, msg: &str) {
     let _ = stdin.read(&mut b);
 }
 
-fn run_shell(stdout: &mut Fd, stdin: &Fd) {
+fn start_logd(stdout: &mut Fd) -> Option<u64> {
+    let mut bin = PathBuf::<128>::new();
+    if resolve_abs_into(&mut OsProbe, LOGD_APP, &mut bin).is_err() {
+        return None;
+    }
+    let Ok(pid) = sys::spawn(bin.as_str(), abi::NS_SELF, &[]) else {
+        let _ = writeln!(stdout, "[init] failed to start {LOGD_APP}");
+        return None;
+    };
+    let mut proc_path = PathBuf::<64>::new();
+    let _ = write!(proc_path, "/proc/sys/{pid}");
+    for _ in 0..512 {
+        if sys::stat(LOG_SRV).is_ok() {
+            if let Ok(fd) = Fd::open(LOG_SRV, false) {
+                let _ = fd.write_all(b"[init] boot complete\n");
+            }
+            let _ = writeln!(stdout, "[ok] init: logd serving {LOG_SRV}");
+            return Some(pid);
+        }
+        if sys::stat(proc_path.as_str()).is_err() {
+            break;
+        }
+    }
+    let _ = writeln!(
+        stdout,
+        "[init] {LOGD_APP} (pid {pid}) did not publish {LOG_SRV}"
+    );
+    Some(pid)
+}
+
+fn run_shell(stdout: &mut Fd, stdin: &Fd, logd_pid: Option<u64>) {
     let mut bin = PathBuf::<128>::new();
     let is_app = match resolve_abs_into(&mut OsProbe, SHELL_APP, &mut bin) {
         Ok(is_app) => is_app,
@@ -125,7 +164,7 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd) {
         .unwrap_or("unknown")
         .trim_end();
     let _ = writeln!(stdout, "[init] {SHELL_APP} (pid {pid}) stopped: {reason}");
-    let orphans = count_adopted_orphans();
+    let orphans = count_adopted_orphans(logd_pid);
     if orphans > 0 {
         let _ = writeln!(stdout, "[init] supervising {orphans} adopted orphan(s)");
     }
@@ -153,17 +192,18 @@ pub extern "C" fn _start() -> ! {
     };
 
     let _ = writeln!(stdout, "[ok] init: PID 1 running");
+    let logd_pid = start_logd(&mut stdout);
     let _ = writeln!(stdout);
     let _ = writeln!(stdout, "MOUNTY_BOOT_OK");
 
     let mut scratch = [0u8; 64];
     loop {
         if sys::stat(SHELL_APP).is_ok() {
-            run_shell(&mut stdout, &stdin);
+            run_shell(&mut stdout, &stdin, logd_pid);
         } else {
             // No shell installed yet: sleep on console input while PID 1 stays alive.
             let _ = stdin.read(&mut scratch);
-            let _ = count_adopted_orphans();
+            let _ = count_adopted_orphans(logd_pid);
         }
     }
 }

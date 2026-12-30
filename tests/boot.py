@@ -70,6 +70,10 @@ def main():
                             b'direct = /apps/echo/base/main("from_bin")\n',
                             b'rc = /apps/echo("--exit", "7", output="exit-code")\n',
                             b'echo(f"elf={out} bin={direct} rc={rc}")\n',
+                            b'write("/srv/log", "hello from sh\\n")\n',
+                            b'log_r = read("/srv/log")\n',
+                            b'echo(f"log_eof={len(log_r)}")\n',
+                            b'cat("/cfg/log")\n',
                             b'clear()\n',
                             b'echo("ac")\x1b[D\x1b[D\x1b[Db\n',
                             b'exit(0)\n',
@@ -82,7 +86,7 @@ def main():
                     if (
                         args.shell
                         and sent == "first"
-                        and "[init] /apps/sh (pid 2) stopped: exit 0" in data
+                        and "[init] /apps/sh (pid 3) stopped: exit 0" in data
                         and data.count("MountyOS sh") >= 2
                     ):
                         vm.stdin.write(b'echo("SHELL_TEST_DONE")\n')
@@ -136,6 +140,7 @@ def main():
             markers.extend([
                 "[ok] initramfs: unpacked ",
                 "[ok] init: PID 1 running",
+                "[ok] init: logd serving /srv/log",
             ])
         if args.ram=="16M":
             markers.append("[ok] Large mmap: ENOMEM and recovery verified")
@@ -152,9 +157,12 @@ def main():
             "Hello, world!",
             "sum=12",
             "elf=from_elf bin=from_bin rc=7",
+            "log_eof=0",
+            "[init] boot complete",
+            "hello from sh",
             "\x1b[2J\x1b[H",
             "abc",
-            "[init] /apps/sh (pid 2) stopped: exit 0",
+            "[init] /apps/sh (pid 3) stopped: exit 0",
             "SHELL_TEST_DONE",
         ])
     if forbidden in data or not all(message in data for message in markers):

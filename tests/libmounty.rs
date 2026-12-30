@@ -3,8 +3,10 @@ use core::alloc::{GlobalAlloc, Layout};
 use std::alloc::{alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use libmounty::abi;
 use libmounty::args::Args;
 use libmounty::heap::{Heap, Pager};
+use libmounty::srv::{encode_reply, encode_stat, Request};
 
 struct HostPager {
     live_bytes: AtomicUsize,
@@ -101,4 +103,35 @@ fn heap_splits_coalesces_reuses_and_unmaps_large_regions() {
 
     // Both direct-mapped regions must be unmapped, leaving only the 64 KiB pool chunk.
     assert_eq!(heap.pager().live_bytes.load(Ordering::Relaxed), 64 * 1024);
+}
+
+#[test]
+fn srv_request_and_reply_codec_round_trip() {
+    let mut pkt = Vec::new();
+    for v in [7u64, abi::REQ_WRITE, 42, 1, 5] {
+        pkt.extend_from_slice(&v.to_le_bytes());
+    }
+    pkt.extend_from_slice(b"hello");
+    let req = Request::parse(&pkt).unwrap();
+    assert_eq!(req.id, 7);
+    assert_eq!(req.op, abi::REQ_WRITE);
+    assert_eq!(req.object, 42);
+    assert_eq!(req.mode, 1);
+    assert_eq!(req.len, 5);
+    assert_eq!(req.data, b"hello");
+    assert_eq!(req.path(), Some("hello"));
+    assert!(Request::parse(&pkt[..abi::REQUEST_HEADER - 1]).is_none());
+
+    let st = encode_stat(123, abi::FILE);
+    assert_eq!(u64::from_le_bytes(st[..8].try_into().unwrap()), 123);
+    assert_eq!(st[8], abi::FILE);
+    assert_eq!(&st[9..], &[0; 7]);
+
+    let mut reply = [0u8; 32];
+    let n = encode_reply(&mut reply, 7, 5, b"hello").unwrap();
+    assert_eq!(n, 21);
+    assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 7);
+    assert_eq!(isize::from_le_bytes(reply[8..16].try_into().unwrap()), 5);
+    assert_eq!(&reply[16..21], b"hello");
+    assert!(encode_reply(&mut [0u8; 15], 7, 0, &[]).is_none());
 }

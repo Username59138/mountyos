@@ -21,6 +21,7 @@ enum Descriptor {
 
 enum Pending {
     Service(service::Pending),
+    ServerRead { fd: u64, addr: usize, len: usize },
     Console { fd: u64, addr: usize, len: usize },
     ProcWait { fd: u64, addr: usize, len: usize },
 }
@@ -38,6 +39,10 @@ impl Files {
         };
         let result = match pending {
             Pending::Service(p) => p.finish(mem, &mut self.entries),
+            Pending::ServerRead { fd, addr, len } => match self.entries.get_mut(*fd) {
+                Some(Descriptor::Server(port)) => port.try_read(mem, *addr, *len),
+                _ => Some(EBADF),
+            },
             Pending::Console { fd, addr, len } => match self.entries.get_mut(*fd) {
                 Some(Descriptor::Local(handle)) => match handle.console() {
                     Ok(Some(_)) => {
@@ -235,7 +240,14 @@ pub fn dispatch(task: &mut Task, tasks: &mut Tasks) -> Result<isize> {
                         n
                     }
                     Descriptor::Local(file) => file.read(&mut data).map_err(errno)?,
-                    Descriptor::Server(port) => port.read(&mut data)?,
+                    Descriptor::Server(port) => match port.try_read(mem, addr, len) {
+                        Some(rc) if rc < 0 => return Err(rc),
+                        Some(rc) => return Ok(rc),
+                        None => {
+                            files.pending = Some(Pending::ServerRead { fd: a, addr, len });
+                            return Ok(0);
+                        }
+                    },
                     Descriptor::Client(client) => {
                         files.pending = Some(Pending::Service(client.request(
                             REQ_READ,

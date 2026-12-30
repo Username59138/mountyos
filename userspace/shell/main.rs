@@ -76,8 +76,19 @@ impl Host for OsHost {
     }
 
     fn write_file(&mut self, path: &str, data: &str) -> Result<(), String> {
-        let _ = sys::remove(path);
-        let fd = Fd::open(path, true).map_err(|e| fmt_err("open", e))?;
+        let fd = match sys::remove(path) {
+            Ok(()) | Err(abi::ENOENT) => Fd::open(path, true),
+            Err(abi::EBUSY | abi::EACCES) => {
+                if let Ok(st) = sys::stat(path) {
+                    if st.mode == 0 {
+                        return Err(fmt_err("open", abi::EACCES));
+                    }
+                }
+                Fd::open(path, false)
+            }
+            Err(e) => return Err(fmt_err("remove", e)),
+        }
+        .map_err(|e| fmt_err("open", e))?;
         fd.write_all(data.as_bytes())
             .map_err(|e| fmt_err("write", e))
     }

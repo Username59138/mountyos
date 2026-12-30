@@ -110,17 +110,21 @@ impl Port {
 }
 
 impl Server {
-    pub fn read(&self, out: &mut [u8]) -> Result<usize> {
-        self.mount.service().map_err(errno)?;
-        let mut queue = self.port.queue.borrow_mut();
-        let data = queue.front().ok_or(EAGAIN)?;
-        if data.len() > out.len() {
-            return Err(EINVAL);
+    pub fn try_read(&self, mem: &mut UserSpace, addr: usize, len: usize) -> Option<isize> {
+        if let Err(err) = self.mount.service().map_err(errno) {
+            return Some(err);
         }
+        let mut queue = self.port.queue.borrow_mut();
+        let data = queue.front()?;
         let n = data.len();
-        out[..n].copy_from_slice(data);
+        if n > len {
+            return Some(EINVAL);
+        }
+        if mem.copy_out(addr, data).is_none() {
+            return Some(EFAULT);
+        }
         queue.pop_front();
-        Ok(n)
+        Some(n as isize)
     }
 
     pub fn write(&self, data: &[u8]) -> Result<usize> {

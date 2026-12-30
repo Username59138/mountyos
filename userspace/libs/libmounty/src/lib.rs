@@ -8,6 +8,7 @@ pub use mounty_abi::{syscall as abi, MountMode};
 pub mod args;
 pub mod heap;
 pub mod io;
+pub mod srv;
 pub mod sys;
 
 pub use heap::Heap;
