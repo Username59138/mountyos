@@ -8,8 +8,10 @@ It manages physical and virtual memory and preempts kernel threads on one CPU.
 The in-memory VFS supports mount namespaces, delegation, copy-on-write and a console node (`/cons`).
 The kernel runs static ELF64 programs in Ring 3, preempts user processes
 and implements the 17 calls in the [draft ABI](docs/KERNEL.md#6-kernel-abi).
-A persistent [init](userspace/init/main.rs) (PID 1) supervises an interactive non-POSIX
-[shell](userspace/shell/main.rs) (`/apps/sh`) built on [libmounty](userspace/libs/libmounty/).
+A persistent [init](userspace/init/main.rs) (PID 1) starts system services (`logd` at `/srv/log`,
+`tuidd` at `/srv/tuid`) and supervises interactive user sessions via `/apps/login` and a non-POSIX
+[shell](userspace/shell/main.rs) (`/apps/sh`) built on [libmounty](userspace/libs/libmounty/),
+[libmpm](userspace/libs/libmpm/) and [libuser](userspace/libs/libuser/).
 
 ![MountyOS 0.0.1 booting in QEMU](docs/boot.png)
 
@@ -40,8 +42,9 @@ A persistent [init](userspace/init/main.rs) (PID 1) supervises an interactive no
   child exchanges requests and shared pages with a userspace service.
 - After these isolated checks, the kernel unpacks `initramfs.tar` into the RAM VFS,
   publishes `/proc/sys` and `/cons`, and launches persistent PID 1 (`/init`).
-  `init` creates the initial directories, binds `/io/stdin` and `/io/stdout`,
-  prints `MOUNTY_BOOT_OK`, adopts orphaned processes and supervises `/apps/sh`.
+  `init` creates the initial directories (including `/orig`, `/users`, `/cfg`, `/srv`),
+  binds `/io/stdin` and `/io/stdout`, starts `logd` (`/srv/log`) and `tuidd` (`/srv/tuid`),
+  prints `MOUNTY_BOOT_OK`, adopts orphaned processes and supervises `/apps/login`.
 
 Two test threads each wait for the other to start without yielding. The kernel
 checks their stack contents and verifies that all stack frames were reclaimed
@@ -127,18 +130,26 @@ A server registers a path with `serve` and uses its descriptor to handle
 client operations. The [kernel specification](docs/KERNEL.md#6-kernel-abi)
 describes the wire format, limits and current error behavior.
 
-This is an experimental single-CPU kernel with an early interactive shell (`/apps/sh`).
-It has no persistent storage, account manager, networking or dynamic linker yet.
+This is an experimental single-CPU kernel with an early userspace (`/apps/login`, `/apps/sh`,
+user accounts, `/srv/log`, `/srv/tuid`, `mpm` and core utilities).
+It has no persistent disk storage, networking or dynamic linker yet.
 
-## Console and interactive shell (`/apps/sh`)
+## Console, users and interactive shell (`/apps/login`, `/apps/sh`)
 
 Kernel output and `/cons` write to COM1 and, when available, a 32-bit RGB framebuffer
 with ANSI CSI support (clear screen, erase-to-EOL, cursor motion) and an underline cursor.
 Input arrives simultaneously from the PS/2 keyboard (IRQ1, Set 1 US QWERTY with arrows,
 Home/End, Delete, Shift/Caps/Ctrl) and COM1 (IRQ4).
 
-`init` mounts `/cons` into `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`) for `/apps/sh`
-and restarts `/apps/sh` if it exits. The shell uses a small non-POSIX expression language:
+`init` starts `logd` (`/srv/log`, mirrored to `/cfg/log`) and `tuidd` (`/srv/tuid`), binds
+`/cons` into `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`), and launches `/apps/login`.
+The default bootstrap account is `orig` (home `/orig`, empty password, full unfiltered namespace).
+Regular users are created with `users("add", "bob")`, authenticated via SHA-256 hashes in
+`/cfg/passwd`, and receive isolated namespaces assembled from `/users/<name>/mount` (mounted
+read-only at `w=0` inside the user's session). Privilege switching works without `setuid` via
+`tuid` ("That User Is Doing") and `su` over `/srv/tuid`.
+
+The shell (`/apps/sh`) uses a small non-POSIX expression language:
 
 ```js
 to_hello = "world"
@@ -146,10 +157,15 @@ def hello(x) { return f"Hello, {x}!" }
 echo(hello(to_hello))
 out = /apps/echo("from_elf")
 rc = /apps/echo("--exit", "7", output="exit-code")
+grep("H", input=cat("hello.txt"))
+users("add", "bob")
+tuid("orig", "status")
 ```
 
-Run `make run` to boot into `/apps/sh` (type directly in the QEMU window or host terminal).
-See [docs/SHELL.md](docs/SHELL.md) for the full language syntax, built-in commands and keybindings.
+Run `make run` to boot into `login:` (type `orig` and press Enter for the empty password,
+directly in the QEMU window or host terminal).
+See [docs/SHELL.md](docs/SHELL.md) for the full language syntax, installed `/apps` utilities
+(`mpm`, `users`, `orig`, `tuid`, `su`, `cat`, `wc`, `head`, `grep`), built-ins and keybindings.
 Run `make tty` to build the standalone diagnostic `build/tty.iso` serial echo image.
 
 ### Kernel panic
@@ -175,10 +191,12 @@ make test-exceptions
 Tests use QEMU software emulation and Python 3.11 or later. Each run has
 a 30-second boot deadline. Adjust the OVMF path for your distribution.
 Host-only targets (`make test-vfs`, `make test-elf`, `make test-tar`, `make test-libmounty`,
-`make test-shell-lang`) cover VFS delegations/revocation/procfs/console, ELF64 validation,
-USTAR initramfs parsing, `libmounty` args/heap, the `sh` language engine and the framebuffer
+`make test-libmpm`, `make test-libuser`, `make test-shell-lang`) cover VFS delegations/revocation/procfs/console,
+ELF64 validation, USTAR initramfs parsing, `libmounty` args/heap/srv, `libmpm` manifest/resolution,
+`libuser` SHA-256/passwd/mount rules/tuid protocol, the `sh` language engine and the framebuffer
 terminal renderer. `make test` runs all host suites plus QEMU boots at 256M, 64M and 16M OOM.
-`make test-shell` drives `/apps/sh` interactively over COM1 and verifies PID 1 respawn.
+`make test-shell` drives `login`, `/apps/sh`, `logd`, `mpm`, pure filters (`wc`/`head`/`grep`),
+user creation (`bob`), read-only `/users/bob/mount` enforcement and nested `su`/`tuid` over COM1.
 
 ## Design
 
