@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Count lines, words, and bytes in files or `/io/stdin`.
+//! Pure `/io/stdin` filter: count lines, words, and bytes.
 #![no_std]
 #![no_main]
 
@@ -47,50 +47,27 @@ fn count_fd(fd: &Fd) -> Result<Counts, isize> {
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     // SAFETY: kernel passes a valid NUL-separated argument block on the stack.
-    let args = unsafe { Args::from_raw(argc, ptr, len) };
+    let mut args = unsafe { Args::from_raw(argc, ptr, len) };
     let Ok(mut stdout) = io::open_stdout() else {
         sys::exit(1);
     };
-    let mut files = 0usize;
-    let mut total = Counts {
-        lines: 0,
-        words: 0,
-        bytes: 0,
-    };
-    let mut code = 0i32;
-    for path in args {
-        files += 1;
-        match Fd::open(path, false).and_then(|fd| count_fd(&fd)) {
-            Ok(c) => {
-                total.lines += c.lines;
-                total.words += c.words;
-                total.bytes += c.bytes;
-                let _ = writeln!(stdout, "{} {} {} {path}", c.lines, c.words, c.bytes);
-            }
-            Err(e) => {
-                let _ = writeln!(stdout, "wc: {path}: {} ({e})", io::err_name(e));
-                code = 1;
-            }
-        }
-    }
-    if files == 0 {
-        match io::open_stdin().and_then(|fd| count_fd(&fd)) {
-            Ok(c) => {
-                let _ = writeln!(stdout, "{} {} {}", c.lines, c.words, c.bytes);
-            }
-            Err(e) => {
-                let _ = writeln!(stdout, "wc: stdin: {} ({e})", io::err_name(e));
-                code = 1;
-            }
-        }
-    } else if files > 1 {
+    if args.next().is_some() {
         let _ = writeln!(
             stdout,
-            "{} {} {} total",
-            total.lines, total.words, total.bytes
+            "usage: wc  (reads /io/stdin; in sh pass input=... or stdin=\"...\")"
         );
+        sys::exit(2);
     }
-    sys::exit(code)
+    match io::open_stdin().and_then(|fd| count_fd(&fd)) {
+        Ok(c) => {
+            let _ = writeln!(stdout, "{} {} {}", c.lines, c.words, c.bytes);
+            sys::exit(0)
+        }
+        Err(e) => {
+            let _ = writeln!(stdout, "wc: stdin: {} ({e})", io::err_name(e));
+            sys::exit(1)
+        }
+    }
 }
 
 #[panic_handler]

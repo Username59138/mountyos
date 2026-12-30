@@ -240,6 +240,7 @@ fn cmd_run(out: &mut Fd, args: &[String]) -> i32 {
         output: OutputMode::Stream,
         ns: None,
         stdin: None,
+        input: None,
         stdout: None,
         data: data_mode,
     };

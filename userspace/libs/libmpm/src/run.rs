@@ -37,6 +37,7 @@ pub struct RunOptions<'a> {
     pub output: OutputMode,
     pub ns: Option<u64>,
     pub stdin: Option<&'a str>,
+    pub input: Option<&'a str>,
     pub stdout: Option<&'a str>,
     pub data: DataMode<'a>,
 }
@@ -48,6 +49,7 @@ impl Default for RunOptions<'_> {
             output: OutputMode::Stream,
             ns: None,
             stdin: None,
+            input: None,
             stdout: None,
             data: DataMode::None,
         }
@@ -146,12 +148,17 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
         Error::BufferTooSmall => format!("path too long: {target}"),
     })?;
 
+    if opts.stdin.is_some() && opts.input.is_some() {
+        return Err(String::from("cannot specify both stdin and input"));
+    }
+
     let capture = matches!(opts.output, OutputMode::Text | OutputMode::Both);
-    let needs_io_edit = capture || opts.stdin.is_some() || opts.stdout.is_some();
+    let needs_io_edit =
+        capture || opts.stdin.is_some() || opts.input.is_some() || opts.stdout.is_some();
     let custom_ns = opts.ns.filter(|&id| id != abi::NS_SELF);
     if custom_ns.is_some() && needs_io_edit {
         return Err(String::from(
-            "cannot capture or redirect stdin/stdout on a custom ns; mount /io/* in that ns or use output=\"exit-code\"/\"stream\"",
+            "cannot capture or redirect stdin/input/stdout on a custom ns; mount /io/* in that ns or use output=\"exit-code\"/\"stream\"",
         ));
     }
 
@@ -167,6 +174,7 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
         return Err(String::from("arguments exceed 4096 bytes"));
     }
 
+    let mut input_path: Option<String> = None;
     let mut capture_path: Option<String> = None;
     let owned_ns = if custom_ns.is_none() {
         Some(Ns::clone_self().map_err(|e| fmt_err("ns_clone", e))?)
@@ -190,23 +198,57 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
         let _ = sys::unmount(target_ns, io::STDIN_PATH);
         sys::mount(target_ns, stdin_src, io::STDIN_PATH, MountMode::Read)
             .map_err(|e| fmt_err("mount stdin", e))?;
+    } else if let Some(input_text) = opts.input {
+        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let tmp = format!("/tmp/.mpm_in_{seq}");
+        let _ = sys::remove(&tmp);
+        let fd = Fd::open(&tmp, true).map_err(|e| fmt_err("create input", e))?;
+        if let Err(e) = fd.write_all(input_text.as_bytes()) {
+            drop(fd);
+            let _ = sys::remove(&tmp);
+            return Err(fmt_err("write input", e));
+        }
+        drop(fd);
+        let _ = sys::unmount(target_ns, io::STDIN_PATH);
+        if let Err(e) = sys::mount(target_ns, &tmp, io::STDIN_PATH, MountMode::Read) {
+            let _ = sys::remove(&tmp);
+            return Err(fmt_err("mount input", e));
+        }
+        input_path = Some(tmp);
     }
 
     if let Some(stdout_dst) = opts.stdout {
         let _ = sys::remove(stdout_dst);
-        let _ = Fd::open(stdout_dst, true).map_err(|e| fmt_err("create stdout", e))?;
-        let _ = sys::unmount(target_ns, io::STDOUT_PATH);
-        sys::mount(target_ns, stdout_dst, io::STDOUT_PATH, MountMode::Write)
-            .map_err(|e| fmt_err("mount stdout", e))?;
+        let res = Fd::open(stdout_dst, true)
+            .map_err(|e| fmt_err("create stdout", e))
+            .and_then(|_| {
+                let _ = sys::unmount(target_ns, io::STDOUT_PATH);
+                sys::mount(target_ns, stdout_dst, io::STDOUT_PATH, MountMode::Write)
+                    .map_err(|e| fmt_err("mount stdout", e))
+            });
+        if let Err(e) = res {
+            if let Some(tmp) = &input_path {
+                let _ = sys::remove(tmp);
+            }
+            return Err(e);
+        }
     } else if capture {
         let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let tmp = format!("/tmp/.mpm_out_{seq}");
         let _ = sys::remove(&tmp);
-        let _ = Fd::open(&tmp, true).map_err(|e| fmt_err("create capture", e))?;
-        let _ = sys::unmount(target_ns, io::STDOUT_PATH);
-        if let Err(e) = sys::mount(target_ns, &tmp, io::STDOUT_PATH, MountMode::Write) {
+        let res = Fd::open(&tmp, true)
+            .map_err(|e| fmt_err("create capture", e))
+            .and_then(|_| {
+                let _ = sys::unmount(target_ns, io::STDOUT_PATH);
+                sys::mount(target_ns, &tmp, io::STDOUT_PATH, MountMode::Write)
+                    .map_err(|e| fmt_err("mount capture", e))
+            });
+        if let Err(e) = res {
             let _ = sys::remove(&tmp);
-            return Err(fmt_err("mount capture", e));
+            if let Some(in_tmp) = &input_path {
+                let _ = sys::remove(in_tmp);
+            }
+            return Err(e);
         }
         capture_path = Some(tmp);
     }
@@ -216,6 +258,9 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
     let pid = match spawn_res {
         Ok(pid) => pid,
         Err(e) => {
+            if let Some(tmp) = &input_path {
+                let _ = sys::remove(tmp);
+            }
             if let Some(tmp) = &capture_path {
                 let _ = sys::remove(tmp);
             }
@@ -224,6 +269,9 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
     };
 
     let code = wait_status(pid);
+    if let Some(tmp) = &input_path {
+        let _ = sys::remove(tmp);
+    }
     let text = if let Some(tmp) = capture_path {
         let raw = Fd::open(&tmp, false)
             .and_then(|fd| read_fd_all(&fd))

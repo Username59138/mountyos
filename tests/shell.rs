@@ -258,6 +258,13 @@ fn path_calls_versus_division_and_output_modes() {
     assert_eq!(sh.host.execs[2].2.output, OutputMode::ExitCode);
     assert_eq!(sh.host.execs[3].2.ns, Some(1));
     assert_eq!(sh.host.execs[3].2.stdout.as_deref(), Some("/tmp/out"));
+
+    sh.eval_line(r#"tool("pat", input="line1\nline2")"#, false)
+        .unwrap();
+    assert_eq!(sh.host.execs[4].2.input.as_deref(), Some("line1\nline2"));
+    assert!(sh
+        .eval_line(r#"tool("pat", stdin="/tmp/a", input="x")"#, false)
+        .is_err());
 }
 
 #[test]

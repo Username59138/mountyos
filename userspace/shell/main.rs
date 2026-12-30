@@ -206,6 +206,7 @@ impl Host for OsHost {
             output,
             ns: opts.ns,
             stdin: opts.stdin.as_deref(),
+            input: opts.input.as_deref(),
             stdout: opts.stdout.as_deref(),
             data: libmpm::DataMode::None,
         };

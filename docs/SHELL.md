@@ -14,7 +14,7 @@ Run `make run` to boot into `login:` (default account: `orig`, empty password). 
 - `users` (`list`, `add <name> [pw]`, `del <name>`, `change-password <name> [pw]`)
 - `orig` (`status`, `change-password [pw]`, `clear-password`)
 - `tuid` (`[-u <user>] <cmd> [args...]`) and `su` (`[user]`)
-- `echo`, `cat`, `wc`, `head`, `grep`
+- `echo`, `cat`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")` or `stdin="file"`)
 
 ---
 
@@ -126,6 +126,7 @@ Calls look like `name(args..., key=val)` or `/path/to/app(args..., key=val)`.
 | `output` | `"stream"`, `"text"`, `"exit-code"`, `"both"` | `"stream"` as statement; `"text"` inside an expression | Controls what the call returns and whether stdout streams to the console |
 | `ns` | non-negative int | cloned current NS | Target namespace ID (from `ns_create()` / `ns_clone()`) to run the process in |
 | `stdin` | path string | inherited `/io/stdin` | File mounted read-only at `/io/stdin` for the child |
+| `input` | any value (`str`) | none | Text written to a temporary file and mounted at `/io/stdin` (mutually exclusive with `stdin`) |
 | `stdout` | path string | inherited `/io/stdout` | File created/mounted writable at `/io/stdout` for the child |
 
 Return values by `output` mode:

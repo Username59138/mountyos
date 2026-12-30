@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Print the first N lines (`-n N`, default 10) of files or `/io/stdin`.
+//! Pure `/io/stdin` filter: print the first N lines (`-n N`, default 10).
 #![no_std]
 #![no_main]
 
@@ -60,37 +60,33 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
         sys::exit(1);
     };
     let mut limit = 10usize;
-    let mut first_file: Option<&str> = None;
-    while let Some(arg) = args.next() {
+    if let Some(arg) = args.next() {
         if arg == "-n" {
             let Some(num) = args.next().and_then(parse_usize) else {
-                let _ = writeln!(stdout, "usage: head [-n count] [file...]");
+                let _ = writeln!(stdout, "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")");
                 sys::exit(2);
             };
             limit = num;
+            if args.next().is_some() {
+                let _ = writeln!(stdout, "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")");
+                sys::exit(2);
+            }
         } else {
-            first_file = Some(arg);
-            break;
+            let _ = writeln!(
+                stdout,
+                "usage: head [-n count]  (reads /io/stdin; in sh pass input=... or stdin=\"...\")"
+            );
+            sys::exit(2);
         }
     }
 
-    let mut code = 0i32;
-    if let Some(path) = first_file {
-        if let Err(e) = Fd::open(path, false).and_then(|fd| head_fd(&fd, &stdout, limit)) {
-            let _ = writeln!(stdout, "head: {path}: {} ({e})", io::err_name(e));
-            code = 1;
+    match io::open_stdin().and_then(|fd| head_fd(&fd, &stdout, limit)) {
+        Ok(()) => sys::exit(0),
+        Err(e) => {
+            let _ = writeln!(stdout, "head: stdin: {} ({e})", io::err_name(e));
+            sys::exit(1)
         }
-        for path in args {
-            if let Err(e) = Fd::open(path, false).and_then(|fd| head_fd(&fd, &stdout, limit)) {
-                let _ = writeln!(stdout, "head: {path}: {} ({e})", io::err_name(e));
-                code = 1;
-            }
-        }
-    } else if let Err(e) = io::open_stdin().and_then(|fd| head_fd(&fd, &stdout, limit)) {
-        let _ = writeln!(stdout, "head: stdin: {} ({e})", io::err_name(e));
-        code = 1;
     }
-    sys::exit(code)
 }
 
 #[panic_handler]

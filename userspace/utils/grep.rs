@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Fixed-string line search (`-i` ignore case, `-v` invert, `-n` line numbers).
+//! Pure `/io/stdin` filter: fixed-string line search (`-i` ignore case, `-v` invert, `-n` line numbers).
 //! Exits 0 if at least one line matched, 1 if none matched, 2 on error.
 #![no_std]
 #![no_main]
@@ -12,6 +12,8 @@ use libmounty::{
 };
 
 const LINE_CAP: usize = 1024;
+const USAGE: &str =
+    "usage: grep [-i] [-v] [-n] <pattern>  (reads /io/stdin; in sh pass input=... or stdin=\"...\")";
 
 struct Opts {
     ignore_case: bool,
@@ -38,7 +40,6 @@ fn contains(haystack: &[u8], needle: &[u8], ignore_case: bool) -> bool {
 
 fn emit_line(
     stdout: &mut Fd,
-    prefix: Option<&str>,
     lineno: usize,
     line: &[u8],
     opts: &Opts,
@@ -50,9 +51,6 @@ fn emit_line(
         return Ok(());
     }
     *matched = true;
-    if let Some(p) = prefix {
-        let _ = write!(stdout, "{p}:");
-    }
     if opts.line_numbers {
         let _ = write!(stdout, "{lineno}:");
     }
@@ -63,7 +61,6 @@ fn emit_line(
 fn grep_fd(
     fd: &Fd,
     stdout: &mut Fd,
-    prefix: Option<&str>,
     needle: &[u8],
     opts: &Opts,
     matched: &mut bool,
@@ -77,15 +74,7 @@ fn grep_fd(
         if n == 0 {
             if line_len > 0 {
                 lineno += 1;
-                emit_line(
-                    stdout,
-                    prefix,
-                    lineno,
-                    &line[..line_len],
-                    opts,
-                    needle,
-                    matched,
-                )?;
+                emit_line(stdout, lineno, &line[..line_len], opts, needle, matched)?;
             }
             return Ok(());
         }
@@ -95,15 +84,7 @@ fn grep_fd(
             }
             if b == b'\n' {
                 lineno += 1;
-                emit_line(
-                    stdout,
-                    prefix,
-                    lineno,
-                    &line[..line_len],
-                    opts,
-                    needle,
-                    matched,
-                )?;
+                emit_line(stdout, lineno, &line[..line_len], opts, needle, matched)?;
                 line_len = 0;
             } else if line_len < LINE_CAP {
                 line[line_len] = b;
@@ -138,7 +119,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
                     b'v' => opts.invert = true,
                     b'n' => opts.line_numbers = true,
                     _ => {
-                        let _ = writeln!(stdout, "usage: grep [-i] [-v] [-n] <pattern> [file...]");
+                        let _ = writeln!(stdout, "{USAGE}");
                         sys::exit(2);
                     }
                 }
@@ -150,54 +131,24 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     }
 
     let Some(pat) = pattern else {
-        let _ = writeln!(stdout, "usage: grep [-i] [-v] [-n] <pattern> [file...]");
+        let _ = writeln!(stdout, "{USAGE}");
         sys::exit(2);
     };
-
-    let mut files = [""; 16];
-    let mut file_count = 0usize;
-    for path in args {
-        if file_count < files.len() {
-            files[file_count] = path;
-            file_count += 1;
-        }
+    if args.next().is_some() {
+        let _ = writeln!(stdout, "{USAGE}");
+        sys::exit(2);
     }
 
     let mut matched = false;
-    let mut had_err = false;
-    if file_count == 0 {
-        if let Err(e) = io::open_stdin()
-            .and_then(|fd| grep_fd(&fd, &mut stdout, None, pat.as_bytes(), &opts, &mut matched))
-        {
+    match io::open_stdin()
+        .and_then(|fd| grep_fd(&fd, &mut stdout, pat.as_bytes(), &opts, &mut matched))
+    {
+        Ok(()) if matched => sys::exit(0),
+        Ok(()) => sys::exit(1),
+        Err(e) => {
             let _ = writeln!(stdout, "grep: stdin: {} ({e})", io::err_name(e));
-            had_err = true;
+            sys::exit(2)
         }
-    } else {
-        let show_name = file_count > 1;
-        for &path in &files[..file_count] {
-            let prefix = if show_name { Some(path) } else { None };
-            if let Err(e) = Fd::open(path, false).and_then(|fd| {
-                grep_fd(
-                    &fd,
-                    &mut stdout,
-                    prefix,
-                    pat.as_bytes(),
-                    &opts,
-                    &mut matched,
-                )
-            }) {
-                let _ = writeln!(stdout, "grep: {path}: {} ({e})", io::err_name(e));
-                had_err = true;
-            }
-        }
-    }
-
-    if had_err {
-        sys::exit(2)
-    } else if matched {
-        sys::exit(0)
-    } else {
-        sys::exit(1)
     }
 }
 

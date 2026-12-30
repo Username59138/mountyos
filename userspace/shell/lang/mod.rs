@@ -34,6 +34,7 @@ pub struct ExecOptions {
     pub output: OutputMode,
     pub ns: Option<u64>,
     pub stdin: Option<String>,
+    pub input: Option<String>,
     pub stdout: Option<String>,
 }
 
@@ -592,6 +593,7 @@ impl<H: Host> Shell<H> {
         };
         let mut ns = None;
         let mut stdin = None;
+        let mut input = None;
         let mut stdout = None;
         for (k, v) in kwargs {
             match k.as_str() {
@@ -614,6 +616,7 @@ impl<H: Host> Shell<H> {
                     Value::Str(p) => stdin = Some(self.resolve_path(p)?),
                     _ => return Err(String::from("stdin must be a path string")),
                 },
+                "input" => input = Some(v.display_string()),
                 "stdout" => match v {
                     Value::Str(p) => stdout = Some(self.resolve_path(p)?),
                     _ => return Err(String::from("stdout must be a path string")),
@@ -621,10 +624,14 @@ impl<H: Host> Shell<H> {
                 other => return Err(format!("unknown keyword argument '{other}'")),
             }
         }
+        if stdin.is_some() && input.is_some() {
+            return Err(String::from("cannot specify both stdin and input"));
+        }
         Ok(ExecOptions {
             output,
             ns,
             stdin,
+            input,
             stdout,
         })
     }
