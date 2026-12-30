@@ -88,7 +88,8 @@ The first build needs internet access. The image is `build/mountyos.iso`.
 
 ## In-memory VFS
 
-The [VFS](kernel/src/vfs/) runs on a single owner thread. A namespace starts
+The [VFS](kernel/src/vfs/) is serialized under `RUN_LOCK` while user processes
+execute in parallel across CPU cores. A namespace starts
 with an empty RAM directory. Mounts can delegate a file or a directory as
 read-only, writable or copy-on-write. A RAM overlay copies a file on its first
 write. Removing or masking an entry hides it from lookup and directory listings.
@@ -167,8 +168,8 @@ users("add", "bob")
 tuid("orig", "status")
 ```
 
-Run `make run` to boot into `login:` (type `orig` and press Enter for the empty password,
-directly in the QEMU window or host terminal).
+Run `make run` (defaults to `SMP=2`, override with `make run SMP=4`) to boot into `login:`
+(type `orig` and press Enter for the empty password, directly in the QEMU window or host terminal).
 See [docs/SHELL.md](docs/SHELL.md) for the full language syntax, installed `/apps` utilities
 (`mpm`, `users`, `orig`, `tuid`, `su`, `cat`, `wc`, `head`, `grep`), built-ins and keybindings.
 Run `make tty` to build the standalone diagnostic `build/tty.iso` serial echo image.
@@ -199,9 +200,10 @@ Host-only targets (`make test-vfs`, `make test-elf`, `make test-tar`, `make test
 `make test-libmpm`, `make test-libuser`, `make test-shell-lang`) cover VFS delegations/revocation/procfs/console,
 ELF64 validation, USTAR initramfs parsing, `libmounty` args/heap/srv, `libmpm` manifest/resolution,
 `libuser` SHA-256/passwd/mount rules/tuid protocol, the `sh` language engine and the framebuffer
-terminal renderer. `make test` runs all host suites plus QEMU boots at 256M, 64M and 16M OOM.
-`make test-shell` drives `login`, `/apps/sh`, `logd`, `mpm`, pure filters (`wc`/`head`/`grep`),
-user creation (`bob`), read-only `/users/bob/mount` enforcement and nested `su`/`tuid` over COM1.
+terminal renderer. `make test` runs all host suites plus QEMU boots at 256M (1-CPU and 4-CPU SMP),
+64M and 16M OOM. `make test-shell` drives `login`, `/apps/sh`, `logd`, `mpm`, pure filters
+(`wc`/`head`/`grep`), user creation (`bob`), read-only `/users/bob/mount` enforcement and nested
+`su`/`tuid` over COM1 on both 1 CPU and 4 CPUs.
 
 ## Design
 
