@@ -8,7 +8,6 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write as _;
 use libmounty::{
-    abi,
     args::Args,
     io::{self, Fd},
     sys, Heap, MountMode,
@@ -16,24 +15,11 @@ use libmounty::{
 use libmpm::{
     manifest::Manifest,
     resolve::{resolve, OsProbe, Resolved},
-    run, DataMode, OutputMode, RunOptions,
+    run::{self, read_fd_all, DataMode, OutputMode, RunOptions},
 };
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
-
-fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let n = fd.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
-}
 
 fn read_text(path: &str) -> Option<String> {
     let fd = Fd::open(path, false).ok()?;
@@ -134,13 +120,6 @@ fn cmd_info(out: &mut Fd, target: &str) -> i32 {
     0
 }
 
-fn ensure_dir(path: &str) -> Result<(), isize> {
-    match sys::mkdir(path) {
-        Ok(()) | Err(abi::EEXIST) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 fn cmd_run(out: &mut Fd, args: &[String]) -> i32 {
     let mut flag_temp = false;
     let mut flag_empty = false;
@@ -190,6 +169,10 @@ fn cmd_run(out: &mut Fd, args: &[String]) -> i32 {
         let _ = writeln!(out, "mpm run: -t, -e, and -r are mutually exclusive");
         return 2;
     }
+    if flag_empty && data_dir.is_some() {
+        let _ = writeln!(out, "mpm run: -e cannot be combined with -d");
+        return 2;
+    }
 
     let target = &args[i];
     let cmd_args = &args[i + 1..];
@@ -215,8 +198,8 @@ fn cmd_run(out: &mut Fd, args: &[String]) -> i32 {
             let data_root = format!("{resolved}/data");
             default_profile = format!("{data_root}/default");
             if !flag_ro {
-                let _ = ensure_dir(&data_root);
-                let _ = ensure_dir(&default_profile);
+                let _ = io::ensure_dir(&data_root);
+                let _ = io::ensure_dir(&default_profile);
             }
             default_profile.as_str()
         };
@@ -225,7 +208,7 @@ fn cmd_run(out: &mut Fd, args: &[String]) -> i32 {
         } else if flag_ro {
             DataMode::ReadOnly(dir)
         } else {
-            if let Err(e) = ensure_dir(dir) {
+            if let Err(e) = io::ensure_dir(dir) {
                 let _ = writeln!(out, "mpm run: mkdir {dir}: {} ({e})", io::err_name(e));
                 return 1;
             }
@@ -244,7 +227,7 @@ fn cmd_run(out: &mut Fd, args: &[String]) -> i32 {
         stdout: None,
         data: data_mode,
     };
-    match run(target, cmd_args, &opts) {
+    match run::run(target, cmd_args, &opts) {
         Ok(res) => res.code as i32,
         Err(err) => {
             let _ = writeln!(out, "mpm run: {err}");

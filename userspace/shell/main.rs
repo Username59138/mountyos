@@ -16,7 +16,7 @@ use libmounty::{
     io::{self, Fd},
     sys, Heap, MountMode,
 };
-use libmpm::{self, OutputMode as MpmOutput, RunOptions};
+use libmpm::{self, run::read_fd_all, OutputMode as MpmOutput, RunOptions};
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
@@ -28,19 +28,6 @@ struct OsHost {
 impl OsHost {
     fn new(stdout: Fd) -> Self {
         Self { stdout }
-    }
-
-    fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 512];
-        loop {
-            let n = fd.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
-        Ok(out)
     }
 }
 
@@ -59,7 +46,7 @@ impl Host for OsHost {
             return Err(format!("not a directory: {path}"));
         }
         let fd = Fd::open(path, false).map_err(|e| fmt_err("open", e))?;
-        let raw = Self::read_fd_all(&fd).map_err(|e| fmt_err("read", e))?;
+        let raw = read_fd_all(&fd).map_err(|e| fmt_err("read", e))?;
         let mut names = Vec::new();
         for part in raw.split(|&b| b == 0) {
             if part.is_empty() {
@@ -72,7 +59,7 @@ impl Host for OsHost {
 
     fn read_file(&mut self, path: &str) -> Result<String, String> {
         let fd = Fd::open(path, false).map_err(|e| fmt_err("open", e))?;
-        let raw = Self::read_fd_all(&fd).map_err(|e| fmt_err("read", e))?;
+        let raw = read_fd_all(&fd).map_err(|e| fmt_err("read", e))?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 

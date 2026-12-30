@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `su` ("Switch User"): open an interactive `/apps/sh` session as another user
-//! (defaults to `orig`) via `/srv/tuid`, or directly when dropping privileges from `orig`.
+//! (defaults to `orig`) via `/srv/tuid`, or directly when already `orig`.
 #![no_std]
 #![no_main]
 
@@ -14,23 +14,22 @@ use libmounty::{
     sys, Heap,
 };
 use libuser::{
-    passwd::{find_user, ORIG_USER, PASSWD_PATH},
+    passwd::{find_user, ORIG_USER},
     session::{
-        build_user_ns, log_event, read_fd_all, read_file_text, read_line_prompt, spawn_shell,
-        wait_pid,
+        build_user_ns, call_tuid, log_event, read_line_prompt, read_passwd, spawn_shell, wait_pid,
     },
-    tuid::{encode_su, parse_response, TUID_SRV},
+    tuid::encode_su,
 };
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
 
-fn run_direct_drop(out: &mut Fd, target: &str) -> Option<i32> {
-    if target == ORIG_USER {
-        return None;
-    }
-    let table = read_file_text(PASSWD_PATH).ok()?;
-    let entry = find_user(&table, target)?;
+fn run_direct_if_privileged(out: &mut Fd, target: &str) -> Option<i32> {
+    let table = read_passwd().ok()?;
+    let Some(entry) = find_user(&table, target) else {
+        let _ = writeln!(out, "su: unknown user '{target}'");
+        return Some(1);
+    };
     let ns = match build_user_ns(entry.name, entry.home) {
         Ok(ns) => ns,
         Err(err) => {
@@ -38,7 +37,7 @@ fn run_direct_drop(out: &mut Fd, target: &str) -> Option<i32> {
             return Some(1);
         }
     };
-    log_event(&format!("[su] drop -> {target}"));
+    log_event(&format!("[su] direct -> {target}"));
     let pid = match spawn_shell(&ns, entry.name, entry.home) {
         Ok(pid) => pid,
         Err(err) => {
@@ -68,7 +67,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
         }
     };
 
-    if let Some(code) = run_direct_drop(&mut out, target) {
+    if let Some(code) = run_direct_if_privileged(&mut out, target) {
         sys::exit(code);
     }
 
@@ -86,26 +85,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
             sys::exit(2);
         }
     };
-    let fd = match Fd::open(TUID_SRV, false) {
-        Ok(fd) => fd,
-        Err(e) => {
-            let _ = writeln!(out, "su: {TUID_SRV}: {} ({e})", io::err_name(e));
-            sys::exit(1);
-        }
-    };
-    if let Err(e) = fd.write_all(&packet) {
-        let _ = writeln!(out, "su: send failed: {} ({e})", io::err_name(e));
-        sys::exit(1);
-    }
-    let raw = match read_fd_all(&fd) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(out, "su: read reply failed: {} ({e})", io::err_name(e));
-            sys::exit(1);
-        }
-    };
-    let text = core::str::from_utf8(&raw).unwrap_or("");
-    match parse_response(text) {
+    match call_tuid(&packet) {
         Ok(code) => sys::exit(code),
         Err(msg) => {
             let _ = writeln!(out, "su: {msg}");

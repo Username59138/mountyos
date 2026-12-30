@@ -67,7 +67,7 @@ fn fmt_err(op: &str, code: isize) -> String {
     format!("{op}: {} ({code})", io::err_name(code))
 }
 
-fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
+pub fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
     loop {
@@ -78,6 +78,17 @@ fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
+}
+
+fn alloc_tmp_path(prefix: &str) -> Result<String, String> {
+    for _ in 0..1024 {
+        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = format!("/tmp/{prefix}_{seq}");
+        if sys::stat(&path).is_err() {
+            return Ok(path);
+        }
+    }
+    Err(String::from("no free temporary file name in /tmp"))
 }
 
 fn wait_status(pid: u64) -> i64 {
@@ -98,10 +109,7 @@ fn wait_status(pid: u64) -> i64 {
 
 fn prepare_self_dir(ns_id: u64) -> Result<(), String> {
     let self_dir = format!("/ns/{ns_id}/self");
-    match sys::mkdir(&self_dir) {
-        Ok(()) | Err(abi::EEXIST) => Ok(()),
-        Err(e) => Err(fmt_err("mkdir /self", e)),
-    }
+    io::ensure_dir(&self_dir).map_err(|e| fmt_err("mkdir /self", e))
 }
 
 fn prepare_self_base(ns_id: u64, base_dir: &str) {
@@ -122,10 +130,7 @@ fn prepare_self_data(ns_id: u64, data: DataMode<'_>) -> Result<(), String> {
             prepare_self_dir(ns_id)?;
             let _ = sys::unmount(ns_id, "/self/data");
             let data_dir = format!("/ns/{ns_id}/self/data");
-            match sys::mkdir(&data_dir) {
-                Ok(()) | Err(abi::EEXIST) => Ok(()),
-                Err(e) => Err(fmt_err("mkdir /self/data", e)),
-            }
+            io::ensure_dir(&data_dir).map_err(|e| fmt_err("mkdir /self/data", e))
         }
         DataMode::Direct(src) => mount_self_data(ns_id, src, MountMode::Write),
         DataMode::Temp(src) => mount_self_data(ns_id, src, MountMode::Ram),
@@ -199,9 +204,7 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
         sys::mount(target_ns, stdin_src, io::STDIN_PATH, MountMode::Read)
             .map_err(|e| fmt_err("mount stdin", e))?;
     } else if let Some(input_text) = opts.input {
-        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        let tmp = format!("/tmp/.mpm_in_{seq}");
-        let _ = sys::remove(&tmp);
+        let tmp = alloc_tmp_path(".mpm_in")?;
         let fd = Fd::open(&tmp, true).map_err(|e| fmt_err("create input", e))?;
         if let Err(e) = fd.write_all(input_text.as_bytes()) {
             drop(fd);
@@ -233,9 +236,15 @@ pub fn run(target: &str, args: &[String], opts: &RunOptions<'_>) -> Result<RunRe
             return Err(e);
         }
     } else if capture {
-        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        let tmp = format!("/tmp/.mpm_out_{seq}");
-        let _ = sys::remove(&tmp);
+        let tmp = match alloc_tmp_path(".mpm_out") {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(in_tmp) = &input_path {
+                    let _ = sys::remove(in_tmp);
+                }
+                return Err(e);
+            }
+        };
         let res = Fd::open(&tmp, true)
             .map_err(|e| fmt_err("create capture", e))
             .and_then(|_| {

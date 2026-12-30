@@ -9,7 +9,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write as _;
 use libmounty::{
     args::Args,
-    io::{self, Fd},
+    io::{self, ensure_dir, Fd},
     sys, Heap,
 };
 use libuser::{
@@ -18,25 +18,14 @@ use libuser::{
         encode_password_hash, find_user, parse_line, remove_user, upsert_user, valid_username,
         ORIG_USER, PASSWD_PATH,
     },
-    session::{ensure_dir, load_or_init_passwd, log_event, read_line_prompt, write_file_text},
+    session::{log_event, prompt_new_password, read_passwd, write_file_text},
 };
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
 
-fn prompt_new_password(out: &mut Fd) -> Option<String> {
-    let stdin = io::open_stdin().ok()?;
-    let pw1 = read_line_prompt(&stdin, out, "new password: ", false)?;
-    let pw2 = read_line_prompt(&stdin, out, "confirm password: ", false)?;
-    if pw1 != pw2 {
-        let _ = writeln!(out, "users: passwords do not match");
-        return None;
-    }
-    Some(pw1)
-}
-
 fn cmd_list(out: &mut Fd) -> i32 {
-    let table = match load_or_init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(
@@ -75,7 +64,7 @@ fn cmd_add(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
         );
         return 2;
     }
-    let table = match load_or_init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(
@@ -92,7 +81,7 @@ fn cmd_add(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
     }
     let password = match pw_arg {
         Some(p) => String::from(p),
-        None => match prompt_new_password(out) {
+        None => match prompt_new_password(out, "users", "") {
             Some(p) => p,
             None => return 1,
         },
@@ -127,7 +116,7 @@ fn cmd_del(out: &mut Fd, name: &str) -> i32 {
         let _ = writeln!(out, "users: cannot delete '{ORIG_USER}'");
         return 2;
     }
-    let table = match load_or_init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(
@@ -160,7 +149,7 @@ fn cmd_change_password(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
         );
         return 2;
     }
-    let table = match load_or_init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(
@@ -178,7 +167,7 @@ fn cmd_change_password(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
     let home = String::from(entry.home);
     let password = match pw_arg {
         Some(p) => String::from(p),
-        None => match prompt_new_password(out) {
+        None => match prompt_new_password(out, "users", "") {
             Some(p) => p,
             None => return 1,
         },

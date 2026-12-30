@@ -6,7 +6,7 @@ use libuser::{
         DEFAULT_PASSWD,
     },
     sha256::{sha256, to_hex},
-    tuid::{encode_exec, encode_su, parse_request, parse_response, TuidReq},
+    tuid::{encode_exec, encode_su, parse_request, parse_response, TuidReply, TuidReq},
     MountMode,
 };
 
@@ -19,6 +19,22 @@ fn sha256_matches_nist_vectors() {
     assert_eq!(
         core::str::from_utf8(&to_hex(&sha256(b"abc"))).unwrap(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // 56-byte input crosses the 56-byte padding boundary (requires an extra block).
+    assert_eq!(
+        core::str::from_utf8(&to_hex(&sha256(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )))
+        .unwrap(),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    // 112-byte input exercises multi-block streaming compression.
+    assert_eq!(
+        core::str::from_utf8(&to_hex(&sha256(
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        )))
+        .unwrap(),
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
     );
 }
 
@@ -104,7 +120,11 @@ fn tuid_protocol_round_trips() {
             args_raw: b"list\0",
         })
     );
-    assert_eq!(parse_response("ok 0\n"), Ok(0));
-    assert_eq!(parse_response("ok 7\n"), Ok(7));
+    assert_eq!(parse_response("pid 42\n"), Ok(TuidReply::Pid(42)));
+    assert_eq!(parse_response("ok 0\n"), Ok(TuidReply::Exit(0)));
+    assert_eq!(parse_response("ok 7\n"), Ok(TuidReply::Exit(7)));
     assert_eq!(parse_response("err bad password\n"), Err("bad password"));
+
+    let huge = "a".repeat(4100);
+    assert!(encode_exec("orig", "pw", "echo", &[huge]).is_err());
 }

@@ -89,6 +89,13 @@ pub fn open_stdout() -> Result<Fd, isize> {
     Fd::open(STDOUT_PATH, false)
 }
 
+pub fn ensure_dir(path: &str) -> Result<(), isize> {
+    match sys::mkdir(path) {
+        Ok(()) | Err(abi::EEXIST) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn write_all(fd: u64, mut bytes: &[u8]) -> Result<(), isize> {
     while !bytes.is_empty() {
         let n = sys::write(fd, bytes)?;

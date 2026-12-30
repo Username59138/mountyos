@@ -65,11 +65,11 @@ USER_LIB_SRCS := userspace/libs/libuser/src/lib.rs userspace/libs/libuser/src/sh
     userspace/libs/libuser/src/passwd.rs userspace/libs/libuser/src/mount_cfg.rs \
     userspace/libs/libuser/src/tuid.rs userspace/libs/libuser/src/session.rs
 
-build/user/liblibuser.rlib: $(USER_LIB_SRCS) build/user/liblibmounty.rlib build/user/liblibmpm_core.rlib
+build/user/liblibuser.rlib: $(USER_LIB_SRCS) build/user/liblibmounty.rlib build/user/liblibmpm.rlib
 	mkdir -p build/user
 	rustc $(USER_FLAGS) --cfg 'feature="alloc"' --crate-name libuser --crate-type rlib \
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
-	    --extern libmpm=build/user/liblibmpm_core.rlib \
+	    --extern libmpm=build/user/liblibmpm.rlib \
 	    userspace/libs/libuser/src/lib.rs -o $@
 
 build/init: userspace/init/main.rs build/user/liblibmounty.rlib build/user/liblibmpm_core.rlib abi/user.ld rust-toolchain.toml
@@ -142,12 +142,12 @@ build/grep: userspace/utils/grep.rs build/user/liblibmounty.rlib abi/user.ld rus
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
 	    userspace/utils/grep.rs -o build/grep
 
-build/tuidd: userspace/daemons/tuidd.rs build/user/liblibmounty.rlib build/user/liblibmpm.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+build/tuidd: userspace/daemons/tuidd.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
 	mkdir -p build
 	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
 	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
-	    --extern libmpm=build/user/liblibmpm.rlib --extern libuser=build/user/liblibuser.rlib \
+	    --extern libuser=build/user/liblibuser.rlib \
 	    userspace/daemons/tuidd.rs -o build/tuidd
 
 build/login: userspace/utils/login.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
@@ -174,12 +174,12 @@ build/orig: userspace/utils/orig.rs build/user/liblibmounty.rlib build/user/libl
 	    --extern libuser=build/user/liblibuser.rlib \
 	    userspace/utils/orig.rs -o build/orig
 
-build/tuid: userspace/utils/tuid.rs build/user/liblibmounty.rlib build/user/liblibmpm.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+build/tuid: userspace/utils/tuid.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
 	mkdir -p build
 	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
 	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
-	    --extern libmpm=build/user/liblibmpm.rlib --extern libuser=build/user/liblibuser.rlib \
+	    --extern libuser=build/user/liblibuser.rlib \
 	    userspace/utils/tuid.rs -o build/tuid
 
 build/su: userspace/utils/su.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
@@ -312,12 +312,12 @@ test-libuser:
 	rustc --edition 2021 --crate-name libmounty --crate-type rlib \
 	    --extern mounty_abi=build/libmounty_abi.rlib \
 	    userspace/libs/libmounty/src/lib.rs -o build/liblibmounty.rlib
-	rustc --edition 2021 --crate-name libmpm --crate-type rlib \
+	rustc --edition 2021 --cfg 'feature="alloc"' --crate-name libmpm --crate-type rlib \
 	    -L dependency=build --extern libmounty=build/liblibmounty.rlib \
-	    userspace/libs/libmpm/src/lib.rs -o build/liblibmpm_core.rlib
+	    userspace/libs/libmpm/src/lib.rs -o build/liblibmpm.rlib
 	rustc --edition 2021 --cfg 'feature="alloc"' --crate-name libuser --crate-type rlib \
 	    -L dependency=build --extern libmounty=build/liblibmounty.rlib \
-	    --extern libmpm=build/liblibmpm_core.rlib \
+	    --extern libmpm=build/liblibmpm.rlib \
 	    userspace/libs/libuser/src/lib.rs -o build/liblibuser.rlib
 	rustc --edition 2021 --test tests/libuser.rs -L dependency=build \
 	    --extern libuser=build/liblibuser.rlib -o build/libuser-tests

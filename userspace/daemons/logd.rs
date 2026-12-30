@@ -112,6 +112,16 @@ impl LogState {
         abi::EMFILE
     }
 
+    fn flush_slot(&mut self, idx: usize) {
+        let len = self.slots[idx].len;
+        if len > 0 {
+            let mut tmp = [0u8; LINE_CAP];
+            tmp[..len].copy_from_slice(&self.slots[idx].buf[..len]);
+            self.slots[idx].len = 0;
+            self.commit_line(&tmp[..len]);
+        }
+    }
+
     fn write(&mut self, object: u64, data: &[u8]) -> isize {
         let Some(idx) = self.slots.iter().position(|s| s.object == object) else {
             return abi::EBADF;
@@ -121,23 +131,14 @@ impl LogState {
                 continue;
             }
             if b == b'\n' {
-                let len = self.slots[idx].len;
-                if len > 0 {
-                    let mut tmp = [0u8; LINE_CAP];
-                    tmp[..len].copy_from_slice(&self.slots[idx].buf[..len]);
-                    self.slots[idx].len = 0;
-                    self.commit_line(&tmp[..len]);
-                }
+                self.flush_slot(idx);
                 continue;
             }
             let len = self.slots[idx].len;
             self.slots[idx].buf[len] = b;
             self.slots[idx].len = len + 1;
             if self.slots[idx].len == LINE_CAP {
-                let mut tmp = [0u8; LINE_CAP];
-                tmp.copy_from_slice(&self.slots[idx].buf);
-                self.slots[idx].len = 0;
-                self.commit_line(&tmp);
+                self.flush_slot(idx);
             }
         }
         data.len() as isize
@@ -147,13 +148,7 @@ impl LogState {
         let Some(idx) = self.slots.iter().position(|s| s.object == object) else {
             return;
         };
-        let len = self.slots[idx].len;
-        if len > 0 {
-            let mut tmp = [0u8; LINE_CAP];
-            tmp[..len].copy_from_slice(&self.slots[idx].buf[..len]);
-            self.slots[idx].len = 0;
-            self.commit_line(&tmp[..len]);
-        }
+        self.flush_slot(idx);
         self.slots[idx].object = 0;
     }
 

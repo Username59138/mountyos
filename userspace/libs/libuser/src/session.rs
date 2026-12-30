@@ -1,33 +1,26 @@
 // SPDX-License-Identifier: MIT
 //! OS helpers for reading/writing `/cfg/passwd`, building user namespaces,
-//! interactive prompts (with silent password entry), and logging to `/srv/log`.
+//! interactive prompts (with silent password entry), `/srv/tuid` calls, and `/srv/log`.
 #![forbid(unsafe_code)]
 
 use crate::{
     mount_cfg::{parse_each, Rule},
     passwd::{DEFAULT_PASSWD, ORIG_HOME, ORIG_USER, PASSWD_PATH},
+    tuid::{parse_response, TuidReply, TUID_SRV},
 };
 use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write as _;
 use libmounty::{
     abi,
-    io::{self, Fd, Ns},
+    io::{self, ensure_dir, Fd, Ns},
     sys, MountMode,
+};
+use libmpm::{
+    resolve::{resolve, OsProbe, Resolved},
+    run::read_fd_all,
 };
 
 pub const LOG_SRV: &str = "/srv/log";
-
-pub fn read_fd_all(fd: &Fd) -> Result<Vec<u8>, isize> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let n = fd.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
-}
 
 pub fn read_file_text(path: &str) -> Result<String, isize> {
     let fd = Fd::open(path, false)?;
@@ -41,14 +34,14 @@ pub fn write_file_text(path: &str, text: &str) -> Result<(), isize> {
     fd.write_all(text.as_bytes())
 }
 
-pub fn ensure_dir(path: &str) -> Result<(), isize> {
-    match sys::mkdir(path) {
-        Ok(()) | Err(abi::EEXIST) => Ok(()),
-        Err(e) => Err(e),
-    }
+/// Read `/cfg/passwd` strictly without creating directories or files.
+/// Fails with `ENOENT` inside unprivileged user namespaces.
+pub fn read_passwd() -> Result<String, isize> {
+    read_file_text(PASSWD_PATH)
 }
 
-pub fn load_or_init_passwd() -> Result<String, isize> {
+/// Bootstrap `/cfg`, `/orig`, and `/cfg/passwd` (for `login` and `tuidd` only).
+pub fn init_passwd() -> Result<String, isize> {
     let _ = ensure_dir("/cfg");
     let _ = ensure_dir(ORIG_HOME);
     match read_file_text(PASSWD_PATH) {
@@ -84,6 +77,21 @@ pub fn wait_pid(pid: u64) -> i32 {
     } else {
         -1
     }
+}
+
+pub fn encode_args(args: &[String]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    for a in args {
+        if a.as_bytes().contains(&0) {
+            return Err("argument contains NUL byte");
+        }
+        out.extend_from_slice(a.as_bytes());
+        out.push(0);
+    }
+    if out.len() > 4096 {
+        return Err("arguments exceed 4096 bytes");
+    }
+    Ok(out)
 }
 
 pub fn apply_mount_config(ns: &Ns, text: &str) -> Result<(), String> {
@@ -168,7 +176,31 @@ fn ensure_io_mounts(ns: &Ns) {
     }
 }
 
-/// Interactive line prompt supporting Backspace and optional silent mode (`echo = false`).
+fn skip_escape_seq(stdin: &Fd) {
+    let mut b = [0u8; 1];
+    if stdin.read(&mut b) != Ok(1) {
+        return;
+    }
+    match b[0] {
+        b'[' => {
+            for _ in 0..8 {
+                if stdin.read(&mut b) != Ok(1) {
+                    break;
+                }
+                if (0x40..=0x7e).contains(&b[0]) {
+                    break;
+                }
+            }
+        }
+        b'O' => {
+            let _ = stdin.read(&mut b);
+        }
+        _ => (),
+    }
+}
+
+/// Interactive line prompt supporting Backspace, silent mode (`echo = false`),
+/// and ignoring ANSI CSI/SS3 arrow/function escape sequences.
 pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
     let _ = stdout.write_all(prompt.as_bytes());
     let mut buf: Vec<u8> = Vec::new();
@@ -201,6 +233,7 @@ pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -
                             let _ = stdout.write_all(b"\x08 \x08");
                         }
                     }
+                    0x1b => skip_escape_seq(stdin),
                     b' '..=b'~' => {
                         if buf.len() < 128 {
                             buf.push(b);
@@ -217,6 +250,19 @@ pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -
     }
 }
 
+pub fn prompt_new_password(out: &mut Fd, prefix: &str, label: &str) -> Option<String> {
+    let stdin = io::open_stdin().ok()?;
+    let p1 = format!("new {label}password: ");
+    let p2 = format!("confirm {label}password: ");
+    let pw1 = read_line_prompt(&stdin, out, &p1, false)?;
+    let pw2 = read_line_prompt(&stdin, out, &p2, false)?;
+    if pw1 != pw2 {
+        let _ = writeln!(out, "{prefix}: passwords do not match");
+        return None;
+    }
+    Some(pw1)
+}
+
 /// Spawn `/apps/sh` in `ns` with `/self/base` mounted and `--cwd <home> --user <user>`.
 pub fn spawn_shell(ns: &Ns, user: &str, home: &str) -> Result<u64, String> {
     let self_dir = format!("/ns/{}/self", ns.id());
@@ -230,4 +276,44 @@ pub fn spawn_shell(ns: &Ns, user: &str, home: &str) -> Result<u64, String> {
     }
     sys::spawn("/apps/sh/base/main", ns.id(), &args)
         .map_err(|e| format!("spawn /apps/sh: {} ({e})", io::err_name(e)))
+}
+
+/// Resolve `cmd` (app directory, short name in `/apps`, or direct binary) and spawn in `ns`.
+pub fn spawn_command(ns: &Ns, cmd: &str, args_raw: &[u8]) -> Result<u64, String> {
+    let resolved = resolve(&mut OsProbe, cmd, &["/apps"])
+        .map_err(|err| format!("resolve '{cmd}': {err:?}"))?;
+    match &resolved {
+        Resolved::App { base_dir, .. } => {
+            let self_dir = format!("/ns/{}/self", ns.id());
+            let _ = ensure_dir(&self_dir);
+            let _ = ns.unmount("/self/base");
+            let _ = ns.mount(base_dir, "/self/base", MountMode::Read);
+        }
+        Resolved::File(_) => {
+            let _ = ns.unmount("/self/base");
+        }
+    }
+    sys::spawn(resolved.binary(), ns.id(), args_raw)
+        .map_err(|e| format!("spawn '{cmd}': {} ({e})", io::err_name(e)))
+}
+
+/// Send an encoded `/srv/tuid` request and wait for the spawned process (or direct exit code).
+pub fn call_tuid(packet: &[u8]) -> Result<i32, String> {
+    let fd =
+        Fd::open(TUID_SRV, false).map_err(|e| format!("{TUID_SRV}: {} ({e})", io::err_name(e)))?;
+    let written = fd
+        .write(packet)
+        .map_err(|e| format!("send failed: {} ({e})", io::err_name(e)))?;
+    if written != packet.len() {
+        return Err(String::from("truncated request"));
+    }
+    let raw =
+        read_fd_all(&fd).map_err(|e| format!("read reply failed: {} ({e})", io::err_name(e)))?;
+    drop(fd);
+    let text = core::str::from_utf8(&raw).unwrap_or("");
+    match parse_response(text) {
+        Ok(TuidReply::Pid(pid)) => Ok(wait_pid(pid)),
+        Ok(TuidReply::Exit(code)) => Ok(code),
+        Err(msg) => Err(String::from(msg)),
+    }
 }

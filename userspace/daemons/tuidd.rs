@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Authorization daemon serving `/srv/tuid` for `/apps/tuid` and `/apps/su`.
+//! Spawns authorized processes without blocking the event loop, avoiding nested
+//! `su`/`tuid` deadlocks.
 #![no_std]
 #![no_main]
 
@@ -8,14 +10,12 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use libmounty::{
     abi,
-    io::Ns,
     srv::{Endpoint, Request},
-    sys, Heap, MountMode,
+    sys, Heap,
 };
-use libmpm::resolve::{resolve, OsProbe, Resolved};
 use libuser::{
     passwd::{find_user, verify_password},
-    session::{build_user_ns, ensure_dir, load_or_init_passwd, log_event, spawn_shell, wait_pid},
+    session::{build_user_ns, init_passwd, log_event, spawn_command, spawn_shell},
     tuid::{parse_request, TuidReq, TUID_SRV},
 };
 
@@ -26,6 +26,7 @@ const MAX_CLIENTS: usize = 8;
 
 struct ClientSlot {
     object: u64,
+    used: bool,
     resp: Vec<u8>,
     pos: usize,
 }
@@ -34,35 +35,18 @@ impl ClientSlot {
     const fn empty() -> Self {
         Self {
             object: 0,
+            used: false,
             resp: Vec::new(),
             pos: 0,
         }
     }
 }
 
-fn spawn_exec(ns: &Ns, cmd: &str, args_raw: &[u8]) -> Result<u64, String> {
-    let resolved =
-        resolve(&mut OsProbe, cmd, &["/apps"]).map_err(|err| format!("resolve {cmd}: {err:?}"))?;
-    match &resolved {
-        Resolved::App { base_dir, .. } => {
-            let self_dir = format!("/ns/{}/self", ns.id());
-            let _ = ensure_dir(&self_dir);
-            let _ = ns.unmount("/self/base");
-            let _ = ns.mount(base_dir, "/self/base", MountMode::Read);
-        }
-        Resolved::File(_) => {
-            let _ = ns.unmount("/self/base");
-        }
-    }
-    sys::spawn(resolved.binary(), ns.id(), args_raw)
-        .map_err(|e| format!("spawn {cmd}: {} ({e})", libmounty::io::err_name(e)))
-}
-
 fn process_request(data: &[u8]) -> String {
     let Some(req) = parse_request(data) else {
         return String::from("err malformed request\n");
     };
-    let table = match load_or_init_passwd() {
+    let table = match init_passwd() {
         Ok(t) => t,
         Err(e) => return format!("err passwd error ({e})\n"),
     };
@@ -80,15 +64,13 @@ fn process_request(data: &[u8]) -> String {
                 Ok(ns) => ns,
                 Err(e) => return format!("err {e}\n"),
             };
-            log_event(&format!("[su] ok target={target}"));
             let pid = match spawn_shell(&ns, entry.name, entry.home) {
                 Ok(pid) => pid,
                 Err(e) => return format!("err {e}\n"),
             };
             drop(ns);
-            let code = wait_pid(pid);
-            log_event(&format!("[su] end target={target} code={code}"));
-            format!("ok {code}\n")
+            log_event(&format!("[su] ok target={target} pid={pid}"));
+            format!("pid {pid}\n")
         }
         TuidReq::Exec {
             target,
@@ -108,14 +90,13 @@ fn process_request(data: &[u8]) -> String {
                 Ok(ns) => ns,
                 Err(e) => return format!("err {e}\n"),
             };
-            log_event(&format!("[tuid] ok target={target} cmd={cmd}"));
-            let pid = match spawn_exec(&ns, cmd, args_raw) {
+            let pid = match spawn_command(&ns, cmd, args_raw) {
                 Ok(pid) => pid,
                 Err(e) => return format!("err {e}\n"),
             };
             drop(ns);
-            let code = wait_pid(pid);
-            format!("ok {code}\n")
+            log_event(&format!("[tuid] ok target={target} cmd={cmd} pid={pid}"));
+            format!("pid {pid}\n")
         }
     }
 }
@@ -148,7 +129,8 @@ impl Daemon {
                 for slot in &mut self.slots {
                     if slot.object == 0 {
                         slot.object = req.object;
-                        slot.resp.clear();
+                        slot.used = false;
+                        slot.resp = Vec::new();
                         slot.pos = 0;
                         let _ = ep.reply_status(req.id, 0);
                         return;
@@ -161,8 +143,12 @@ impl Daemon {
                     let _ = ep.reply_status(req.id, abi::EBADF);
                     return;
                 };
-                let response = process_request(req.data);
-                slot.resp = response.into_bytes();
+                if slot.used {
+                    let _ = ep.reply_status(req.id, abi::EINVAL);
+                    return;
+                }
+                slot.used = true;
+                slot.resp = process_request(req.data).into_bytes();
                 slot.pos = 0;
                 let _ = ep.reply_status(req.id, req.data.len() as isize);
             }
@@ -179,7 +165,8 @@ impl Daemon {
             abi::REQ_CLOSE => {
                 if let Some(slot) = self.slots.iter_mut().find(|s| s.object == req.object) {
                     slot.object = 0;
-                    slot.resp.clear();
+                    slot.used = false;
+                    slot.resp = Vec::new();
                     slot.pos = 0;
                 }
             }
@@ -192,7 +179,7 @@ impl Daemon {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let _ = load_or_init_passwd();
+    let _ = init_passwd();
     let Ok(ep) = Endpoint::serve(TUID_SRV) else {
         sys::exit(1);
     };

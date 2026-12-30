@@ -121,15 +121,37 @@ def main():
                         lines = [
                             b'cat("/users/bob/mount")\n',
                             b'write("/users/bob/mount", "hack")\n',
+                            b'orig("status")\n',
+                            b'stat("/cfg")\n',
                             b'stat("/cfg/passwd")\n',
                             b'tuid("orig", "status")\n',
                             b'\n',
-                            b'exit(0)\n',
+                            b'su("orig")\n',
+                            b'\n',
                         ]
                         for line in lines:
                             vm.stdin.write(line)
                             vm.stdin.flush()
                             time.sleep(0.08)
+                        sent = "bob_su"
+                    if (
+                        args.shell
+                        and sent == "bob_su"
+                        and data.count("orig:/orig> ") >= 2
+                    ):
+                        for line in [b'tuid("orig", "status")\n', b'echo("NESTED_SU_OK")\n', b'exit(0)\n']:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            time.sleep(0.08)
+                        sent = "bob_su_exit"
+                    if (
+                        args.shell
+                        and sent == "bob_su_exit"
+                        and "NESTED_SU_OK" in data
+                        and data.count("bob:/users/bob> ") >= 8
+                    ):
+                        vm.stdin.write(b'exit(0)\n')
+                        vm.stdin.flush()
                         sent = "bob_cmds"
                     if (
                         args.shell
@@ -144,7 +166,7 @@ def main():
                     if (
                         args.shell
                         and sent == "relogin"
-                        and data.count("orig:/orig> ") >= 2
+                        and data.count("orig:/orig> ") >= 3
                     ):
                         vm.stdin.write(b'echo("SHELL_TEST_DONE")\n')
                         vm.stdin.flush()
@@ -227,7 +249,9 @@ def main():
             "bob:/users/bob> ",
             "mount /users/bob/mount /users/bob/mount read",
             "open: EACCES (-13)",
+            "orig: cannot access /cfg/passwd: ENOENT (-2)",
             "stat: ENOENT (-2)",
+            "NESTED_SU_OK",
             "\x1b[2J\x1b[H",
             "abc",
             "SHELL_TEST_DONE",

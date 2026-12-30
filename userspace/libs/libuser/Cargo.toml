@@ -11,4 +11,4 @@ alloc = []
 
 [dependencies]
 libmounty = { path = "../libmounty" }
-libmpm = { path = "../libmpm", default-features = false }
+libmpm = { path = "../libmpm" }

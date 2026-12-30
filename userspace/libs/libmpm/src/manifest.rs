@@ -117,6 +117,26 @@ impl<'a> Manifest<'a> {
     }
 }
 
+/// Extract an explicit `entry <name>` from a manifest using the same rules as `Manifest::parse`.
+pub fn parse_entry(text: &str) -> Result<Option<&str>, Error> {
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        if parts.next() == Some("entry") {
+            let entry = parts.next().ok_or(Error::InvalidManifest)?;
+            if parts.next().is_some() || !valid_entry(entry) {
+                return Err(Error::InvalidManifest);
+            }
+            found = Some(entry);
+        }
+    }
+    Ok(found)
+}
+
 fn valid_entry(entry: &str) -> bool {
     !entry.is_empty()
         && entry != "."

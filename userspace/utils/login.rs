@@ -13,7 +13,7 @@ use libmounty::{io, sys, Heap};
 use libuser::{
     passwd::{find_user, verify_password},
     session::{
-        build_user_ns, load_or_init_passwd, log_event, read_line_prompt, spawn_shell, wait_pid,
+        build_user_ns, init_passwd, log_event, read_line_prompt, read_passwd, spawn_shell, wait_pid,
     },
 };
 
@@ -28,7 +28,7 @@ pub extern "C" fn _start() -> ! {
     let Ok(mut stdout) = io::open_stdout() else {
         sys::exit(1);
     };
-    let _ = load_or_init_passwd();
+    let _ = init_passwd();
 
     let _ = writeln!(
         stdout,
@@ -46,7 +46,7 @@ pub extern "C" fn _start() -> ! {
             continue;
         };
 
-        let table = match load_or_init_passwd() {
+        let table = match read_passwd() {
             Ok(t) => t,
             Err(e) => {
                 let _ = writeln!(

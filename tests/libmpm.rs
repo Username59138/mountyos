@@ -115,6 +115,10 @@ fn rejects_missing_binary_and_manifest_path_traversal() {
         parse_manifest_entry("entry sub/bin\n"),
         Err(Error::InvalidManifest)
     );
+    assert_eq!(
+        parse_manifest_entry("entry main extra\n"),
+        Err(Error::InvalidManifest)
+    );
     assert_eq!(parse_manifest_entry("# comment\nname app\n"), Ok(None));
 
     let mut probe = MockProbe::default();

@@ -26,34 +26,10 @@ pub trait Probe {
     fn read_manifest(&mut self, path: &str, out: &mut [u8]) -> Option<usize>;
 }
 
-/// Extract `entry <name>` from a manifest file. Rejects path separators or `..`
-/// so an app manifest cannot point outside its own `base/` directory.
+/// Extract `entry <name>` from a manifest file. Rejects path separators, `..`,
+/// or extra trailing tokens so an app manifest cannot point outside `base/`.
 pub fn parse_manifest_entry(text: &str) -> Result<Option<&str>, Error> {
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("entry") {
-            let Some(first) = rest.chars().next() else {
-                continue;
-            };
-            if !first.is_ascii_whitespace() {
-                continue;
-            }
-            let entry = rest.trim();
-            if entry.is_empty()
-                || entry == "."
-                || entry == ".."
-                || entry.contains('/')
-                || entry.contains('\0')
-            {
-                return Err(Error::InvalidManifest);
-            }
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
+    crate::manifest::parse_entry(text)
 }
 
 /// Stack-backed path formatter usable without `alloc` (e.g. from `init`).

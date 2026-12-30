@@ -215,37 +215,50 @@ pub fn dispatch(task: &mut Task, tasks: &mut Tasks) -> Result<isize> {
                 return Err(EINVAL);
             }
             let len = (c as usize).min(MAX_IO);
-            let mut data = vec![0; len];
             let addr = b as usize;
             if n == Call::Read as u64 {
                 if !mem.writable(addr, len) {
                     return Err(EFAULT);
                 }
-                let count = match entry {
+                match entry {
                     Descriptor::Local(file) if file.is_wait() => {
-                        match file.try_wait(&mut data).map_err(errno)? {
-                            Some(n) => n,
+                        let mut buf = [0u8; 64];
+                        let cap = len.min(buf.len());
+                        match file.try_wait(&mut buf[..cap]).map_err(errno)? {
+                            Some(n) => {
+                                mem.copy_out(addr, &buf[..n]).ok_or(EFAULT)?;
+                                Ok(n as isize)
+                            }
                             None => {
                                 files.pending = Some(Pending::ProcWait { fd: a, addr, len });
-                                return Ok(0);
+                                Ok(0)
                             }
                         }
                     }
                     Descriptor::Local(file) if file.console().map_err(errno)?.is_some() => {
-                        let n = crate::console::read_input(&mut data);
+                        let mut buf = [0u8; 256];
+                        let cap = len.min(buf.len());
+                        let n = crate::console::read_input(&mut buf[..cap]);
                         if n == 0 {
                             files.pending = Some(Pending::Console { fd: a, addr, len });
-                            return Ok(0);
+                            Ok(0)
+                        } else {
+                            mem.copy_out(addr, &buf[..n]).ok_or(EFAULT)?;
+                            Ok(n as isize)
                         }
-                        n
                     }
-                    Descriptor::Local(file) => file.read(&mut data).map_err(errno)?,
+                    Descriptor::Local(file) => {
+                        let mut data = vec![0; len];
+                        let count = file.read(&mut data).map_err(errno)?;
+                        mem.copy_out(addr, &data[..count]).ok_or(EFAULT)?;
+                        Ok(count as isize)
+                    }
                     Descriptor::Server(port) => match port.try_read(mem, addr, len) {
-                        Some(rc) if rc < 0 => return Err(rc),
-                        Some(rc) => return Ok(rc),
+                        Some(rc) if rc < 0 => Err(rc),
+                        Some(rc) => Ok(rc),
                         None => {
                             files.pending = Some(Pending::ServerRead { fd: a, addr, len });
-                            return Ok(0);
+                            Ok(0)
                         }
                     },
                     Descriptor::Client(client) => {
@@ -255,12 +268,11 @@ pub fn dispatch(task: &mut Task, tasks: &mut Tasks) -> Result<isize> {
                             len.min(MAX_IO - 16),
                             &[],
                         )?));
-                        return Ok(0);
+                        Ok(0)
                     }
-                };
-                mem.copy_out(addr, &data[..count]).ok_or(EFAULT)?;
-                Ok(count as isize)
+                }
             } else {
+                let mut data = vec![0; len];
                 mem.copy_in(addr, &mut data).ok_or(EFAULT)?;
                 let count = match entry {
                     Descriptor::Local(file) => file.write(&data).map_err(errno)?,

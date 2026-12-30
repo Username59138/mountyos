@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `tuid` ("That User Is Doing"): run a command in another user's namespace
-//! (defaults to `orig`) via `/srv/tuid`, or directly when dropping privileges from `orig`.
+//! (defaults to `orig`) via `/srv/tuid`, or directly when already `orig`.
 #![no_std]
 #![no_main]
 
@@ -11,27 +11,38 @@ use core::fmt::Write as _;
 use libmounty::{
     args::Args,
     io::{self, Fd},
-    sys, Heap, MountMode,
+    sys, Heap,
 };
-use libmpm::resolve::{resolve, OsProbe, Resolved};
 use libuser::{
-    passwd::{find_user, ORIG_USER, PASSWD_PATH},
+    passwd::{find_user, ORIG_USER},
     session::{
-        build_user_ns, ensure_dir, log_event, read_fd_all, read_file_text, read_line_prompt,
-        wait_pid,
+        build_user_ns, call_tuid, encode_args, log_event, read_line_prompt, read_passwd,
+        spawn_command, wait_pid,
     },
-    tuid::{encode_exec, parse_response, TUID_SRV},
+    tuid::encode_exec,
 };
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
 
-fn run_direct_drop(out: &mut Fd, target: &str, cmd: &str, cmd_args: &[String]) -> Option<i32> {
-    if target == ORIG_USER {
-        return None;
-    }
-    let table = read_file_text(PASSWD_PATH).ok()?;
-    let entry = find_user(&table, target)?;
+fn run_direct_if_privileged(
+    out: &mut Fd,
+    target: &str,
+    cmd: &str,
+    cmd_args: &[String],
+) -> Option<i32> {
+    let table = read_passwd().ok()?;
+    let Some(entry) = find_user(&table, target) else {
+        let _ = writeln!(out, "tuid: unknown user '{target}'");
+        return Some(1);
+    };
+    let arg_bytes = match encode_args(cmd_args) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = writeln!(out, "tuid: {e}");
+            return Some(2);
+        }
+    };
     let ns = match build_user_ns(entry.name, entry.home) {
         Ok(ns) => ns,
         Err(err) => {
@@ -39,38 +50,15 @@ fn run_direct_drop(out: &mut Fd, target: &str, cmd: &str, cmd_args: &[String]) -
             return Some(1);
         }
     };
-    let resolved = match resolve(&mut OsProbe, cmd, &["/apps"]) {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = writeln!(out, "tuid: resolve '{cmd}': {err:?}");
-            return Some(1);
-        }
-    };
-    match &resolved {
-        Resolved::App { base_dir, .. } => {
-            let self_dir = format!("/ns/{}/self", ns.id());
-            let _ = ensure_dir(&self_dir);
-            let _ = ns.unmount("/self/base");
-            let _ = ns.mount(base_dir, "/self/base", MountMode::Read);
-        }
-        Resolved::File(_) => {
-            let _ = ns.unmount("/self/base");
-        }
-    }
-    let mut arg_bytes = Vec::new();
-    for a in cmd_args {
-        arg_bytes.extend_from_slice(a.as_bytes());
-        arg_bytes.push(0);
-    }
-    log_event(&format!("[tuid] drop -> {target}: {cmd}"));
-    let pid = match sys::spawn(resolved.binary(), ns.id(), &arg_bytes) {
+    let pid = match spawn_command(&ns, cmd, &arg_bytes) {
         Ok(pid) => pid,
-        Err(e) => {
-            let _ = writeln!(out, "tuid: spawn: {} ({e})", io::err_name(e));
+        Err(err) => {
+            let _ = writeln!(out, "tuid: {err}");
             return Some(1);
         }
     };
     drop(ns);
+    log_event(&format!("[tuid] direct -> {target}: {cmd}"));
     Some(wait_pid(pid))
 }
 
@@ -101,7 +89,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     let cmd = &args[i];
     let cmd_args = &args[i + 1..];
 
-    if let Some(code) = run_direct_drop(&mut out, &target, cmd, cmd_args) {
+    if let Some(code) = run_direct_if_privileged(&mut out, &target, cmd, cmd_args) {
         sys::exit(code);
     }
 
@@ -119,26 +107,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
             sys::exit(2);
         }
     };
-    let fd = match Fd::open(TUID_SRV, false) {
-        Ok(fd) => fd,
-        Err(e) => {
-            let _ = writeln!(out, "tuid: {TUID_SRV}: {} ({e})", io::err_name(e));
-            sys::exit(1);
-        }
-    };
-    if let Err(e) = fd.write_all(&packet) {
-        let _ = writeln!(out, "tuid: send failed: {} ({e})", io::err_name(e));
-        sys::exit(1);
-    }
-    let raw = match read_fd_all(&fd) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(out, "tuid: read reply failed: {} ({e})", io::err_name(e));
-            sys::exit(1);
-        }
-    };
-    let text = core::str::from_utf8(&raw).unwrap_or("");
-    match parse_response(text) {
+    match call_tuid(&packet) {
         Ok(code) => sys::exit(code),
         Err(msg) => {
             let _ = writeln!(out, "tuid: {msg}");

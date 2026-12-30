@@ -14,25 +14,14 @@ use libmounty::{
 };
 use libuser::{
     passwd::{encode_password_hash, find_user, upsert_user, ORIG_HOME, ORIG_USER, PASSWD_PATH},
-    session::{load_or_init_passwd, log_event, read_line_prompt, write_file_text},
+    session::{log_event, prompt_new_password, read_passwd, write_file_text},
 };
 
 #[global_allocator]
 static ALLOC: Heap = Heap::new();
 
-fn prompt_new_password(out: &mut Fd) -> Option<String> {
-    let stdin = io::open_stdin().ok()?;
-    let pw1 = read_line_prompt(&stdin, out, "new orig password: ", false)?;
-    let pw2 = read_line_prompt(&stdin, out, "confirm orig password: ", false)?;
-    if pw1 != pw2 {
-        let _ = writeln!(out, "orig: passwords do not match");
-        return None;
-    }
-    Some(pw1)
-}
-
 fn cmd_status(out: &mut Fd) -> i32 {
-    let table = match load_or_init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(
@@ -55,7 +44,7 @@ fn cmd_status(out: &mut Fd) -> i32 {
 }
 
 fn cmd_set_password(out: &mut Fd, pw: Option<&str>) -> i32 {
-    let table = match load_or_init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(
@@ -68,7 +57,7 @@ fn cmd_set_password(out: &mut Fd, pw: Option<&str>) -> i32 {
     };
     let password = match pw {
         Some(p) => String::from(p),
-        None => match prompt_new_password(out) {
+        None => match prompt_new_password(out, "orig", "orig ") {
             Some(p) => p,
             None => return 1,
         },
