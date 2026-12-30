@@ -86,6 +86,7 @@ pub fn read_scancode() -> Option<u8> {
 
 extern "C" {
     pub fn tables_init();
+    pub fn cpu_current_id() -> u32;
     pub fn syscall_init() -> bool;
     pub fn user_enter(root: usize, frame: *mut crate::interrupts::Frame);
     pub fn irq_save() -> u64;
@@ -108,8 +109,13 @@ extern "C" {
     pub fn invalidate_page(address: usize);
 }
 
+pub fn cpu_id() -> u32 {
+    // SAFETY: returns 0 before per-CPU GS_BASE is initialized, and the logical CPU ID afterward.
+    unsafe { cpu_current_id() }
+}
+
 pub fn without_irqs<R>(f: impl FnOnce() -> R) -> R {
-    // SAFETY: single CPU, panic=abort. Nested calls preserve the previous IF.
+    // SAFETY: panic=abort. Nested calls preserve the previous local IF.
     let flags = unsafe { irq_save() };
     let result = f();
     unsafe { irq_restore(flags) };

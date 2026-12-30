@@ -61,14 +61,31 @@ impl Write for Output {
     }
 }
 
-pub fn print(args: fmt::Arguments<'_>) {
+static PRINT_LOCK: AtomicBool = AtomicBool::new(false);
+
+fn with_print_lock(f: impl FnOnce()) {
     hal::without_irqs(|| {
+        while PRINT_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while PRINT_LOCK.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+        f();
+        PRINT_LOCK.store(false, Ordering::Release);
+    });
+}
+
+pub fn print(args: fmt::Arguments<'_>) {
+    with_print_lock(|| {
         let _ = Output.write_fmt(args);
     });
 }
 
 pub fn write_bytes(bytes: &[u8]) {
-    hal::without_irqs(|| {
+    with_print_lock(|| {
         for chunk in bytes.utf8_chunks() {
             let _ = Output.write_str(chunk.valid());
             if !chunk.invalid().is_empty() {

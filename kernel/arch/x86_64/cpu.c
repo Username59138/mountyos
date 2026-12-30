@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <cpuid.h>
+
+#define MAX_CPUS 16
 
 struct __attribute__((packed)) descriptor {
     uint16_t limit;
@@ -21,39 +24,104 @@ struct __attribute__((packed)) gate {
 _Static_assert(sizeof(struct task_state) == 104, "TSS layout");
 _Static_assert(sizeof(struct gate) == 16, "IDT gate layout");
 
+/* Per-CPU state addressed via IA32_GS_BASE while in Ring 0.
+ * Offsets 0, 8, 16, and 24 are referenced directly from interrupts.S and cpu_current_id. */
+struct __attribute__((aligned(64))) cpu_local {
+    uint64_t kernel_rsp;
+    uint64_t user_rsp;
+    uint64_t entry_top;
+    uint32_t cpu_id;
+    uint32_t lapic_id;
+    struct task_state tss;
+    uint64_t gdt[7] __attribute__((aligned(16)));
+};
+_Static_assert(offsetof(struct cpu_local, kernel_rsp) == 0, "kernel_rsp offset");
+_Static_assert(offsetof(struct cpu_local, user_rsp) == 8, "user_rsp offset");
+_Static_assert(offsetof(struct cpu_local, entry_top) == 16, "entry_top offset");
+_Static_assert(offsetof(struct cpu_local, cpu_id) == 24, "cpu_id offset");
+
 extern void load_segments(const struct descriptor *gdtr);
 extern const uintptr_t vector_table[256];
-extern uint8_t user_entry_top[];
 extern void syscall_entry(void);
-static struct task_state tss;
-static uint64_t gdt[7] __attribute__((aligned(16))) = {
-    0, 0x00af9a000000ffffULL, 0x00cf92000000ffffULL, 0, 0,
-    0x00cff2000000ffffULL, 0x00affa000000ffffULL // CPL3 data 0x2b, code 0x33
-};
+
+static struct cpu_local cpus[MAX_CPUS];
 static struct gate idt[256] __attribute__((aligned(16)));
-static uint8_t emergency[3][16384] __attribute__((aligned(16)));
+static uint8_t bsp_emergency[3][16384] __attribute__((aligned(16)));
+static uint8_t bsp_entry_stack[16384] __attribute__((aligned(16)));
+static volatile bool percpu_ready = false;
 
-void tables_init(void) {
-    tss.rsp[0] = (uintptr_t)user_entry_top;
-    tss.iomap = sizeof tss;
-    for (unsigned i = 0; i < 3; ++i)
-        tss.ist[i] = (uintptr_t)emergency[i] + sizeof emergency[i];
+static void write_msr(uint32_t reg, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(reg), "a"((uint32_t)value),
+                      "d"((uint32_t)(value >> 32)) : "memory");
+}
 
-    uintptr_t base = (uintptr_t)&tss;
-    gdt[3] = (sizeof tss - 1) | ((base & 0xffffff) << 16)
-           | (0x89ULL << 40) | ((base & 0xff000000) << 32);
-    gdt[4] = base >> 32;
-    const struct descriptor gdtr = {sizeof gdt - 1, (uintptr_t)gdt};
+void cpu_init_tables(
+    uint32_t id,
+    uint32_t lapic_id,
+    uintptr_t entry_top,
+    uintptr_t ist1_top,
+    uintptr_t ist2_top,
+    uintptr_t ist3_top
+) {
+    if (id >= MAX_CPUS) return;
+    struct cpu_local *cpu = &cpus[id];
+    cpu->kernel_rsp = 0;
+    cpu->user_rsp = 0;
+    cpu->entry_top = entry_top;
+    cpu->cpu_id = id;
+    cpu->lapic_id = lapic_id;
+
+    cpu->tss = (struct task_state){0};
+    cpu->tss.rsp[0] = entry_top;
+    cpu->tss.iomap = sizeof cpu->tss;
+    cpu->tss.ist[0] = ist1_top;
+    cpu->tss.ist[1] = ist2_top;
+    cpu->tss.ist[2] = ist3_top;
+
+    cpu->gdt[0] = 0;
+    cpu->gdt[1] = 0x00af9a000000ffffULL; /* CPL0 code 0x08 */
+    cpu->gdt[2] = 0x00cf92000000ffffULL; /* CPL0 data 0x10 */
+    uintptr_t base = (uintptr_t)&cpu->tss;
+    cpu->gdt[3] = (sizeof cpu->tss - 1) | ((base & 0xffffff) << 16)
+                | (0x89ULL << 40) | ((base & 0xff000000) << 32);
+    cpu->gdt[4] = base >> 32;
+    cpu->gdt[5] = 0x00cff2000000ffffULL; /* CPL3 data 0x2b */
+    cpu->gdt[6] = 0x00affa000000ffffULL; /* CPL3 code 0x33 */
+
+    const struct descriptor gdtr = {sizeof cpu->gdt - 1, (uintptr_t)cpu->gdt};
     load_segments(&gdtr);
 
+    /* load_segments zeroes %gs (clearing GS_BASE); install per-CPU GS_BASE right after. */
+    write_msr(0xc0000101u, (uintptr_t)cpu); /* IA32_GS_BASE */
+    write_msr(0xc0000102u, 0);              /* IA32_KERNEL_GS_BASE */
+
+    const struct descriptor idtr = {sizeof idt - 1, (uintptr_t)idt};
+    __asm__ volatile ("lidt %0" : : "m"(idtr) : "memory");
+}
+
+void tables_init(void) {
     for (unsigned i = 0; i < 256; ++i) {
         uintptr_t pc = vector_table[i];
         // Dedicated double fault, NMI and machine check stacks.
         uint8_t ist = i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0;
         idt[i] = (struct gate){pc, 0x08, ist, 0x8e, pc >> 16, pc >> 32, 0};
     }
-    const struct descriptor idtr = {sizeof idt - 1, (uintptr_t)idt};
-    __asm__ volatile ("lidt %0" : : "m"(idtr) : "memory");
+    cpu_init_tables(
+        0,
+        0,
+        (uintptr_t)bsp_entry_stack + sizeof bsp_entry_stack,
+        (uintptr_t)bsp_emergency[0] + sizeof bsp_emergency[0],
+        (uintptr_t)bsp_emergency[1] + sizeof bsp_emergency[1],
+        (uintptr_t)bsp_emergency[2] + sizeof bsp_emergency[2]
+    );
+    percpu_ready = true;
+}
+
+uint32_t cpu_current_id(void) {
+    if (!percpu_ready) return 0;
+    uint32_t id;
+    __asm__ volatile ("movl %%gs:24, %0" : "=r"(id));
+    return id;
 }
 
 uint64_t irq_save(void) {
@@ -113,11 +181,6 @@ void activate_root(uintptr_t root) {
 }
 void invalidate_page(uintptr_t address) {
     __asm__ volatile ("invlpg (%0)" : : "r"(address) : "memory");
-}
-
-static void write_msr(uint32_t reg, uint64_t value) {
-    __asm__ volatile ("wrmsr" : : "c"(reg), "a"((uint32_t)value),
-                      "d"((uint32_t)(value >> 32)) : "memory");
 }
 
 bool syscall_init(void) {

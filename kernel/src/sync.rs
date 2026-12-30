@@ -1,35 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::hal;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Short, non-reentrant critical sections on the bootstrap processor.
-/// Closures cannot wait, yield or enable interrupts. NMI paths never borrow.
+const UNLOCKED: u32 = u32::MAX;
+
+/// Short, non-reentrant IRQ-safe spinlock.
+/// Closures cannot wait, yield, or re-enable interrupts. NMI paths never borrow.
+/// Detects same-CPU recursive borrows immediately while spinning cleanly across CPUs.
 pub struct IrqCell<T> {
-    busy: AtomicBool,
+    owner: AtomicU32,
     value: UnsafeCell<T>,
 }
 
-// SAFETY: disabling preemption and the borrow flag grant exclusive access.
+// SAFETY: disabling local IRQs and acquiring exclusive ownership grants exclusive access.
 unsafe impl<T: Send> Sync for IrqCell<T> {}
 
 impl<T> IrqCell<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            busy: AtomicBool::new(false),
+            owner: AtomicU32::new(UNLOCKED),
             value: UnsafeCell::new(value),
         }
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         hal::without_irqs(|| {
-            assert!(
-                !self.busy.swap(true, Ordering::Acquire),
+            let me = hal::cpu_id();
+            assert_ne!(
+                self.owner.load(Ordering::Relaxed),
+                me,
                 "recursive kernel borrow"
             );
-            // SAFETY: the flag is held for this call and references cannot escape.
+            while self
+                .owner
+                .compare_exchange_weak(UNLOCKED, me, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                while self.owner.load(Ordering::Relaxed) != UNLOCKED {
+                    core::hint::spin_loop();
+                }
+            }
+            // SAFETY: exclusive ownership is held for this call and references cannot escape.
             let result = f(unsafe { &mut *self.value.get() });
-            self.busy.store(false, Ordering::Release);
+            self.owner.store(UNLOCKED, Ordering::Release);
             result
         })
     }

@@ -45,9 +45,15 @@ isr_\n:
 .noaltmacro
 
 /* See Frame in interrupts.rs. All kernel code uses the integer-only ABI
- * with no red zone. The dispatcher may return another thread's frame. */
+ * with no red zone. GS_BASE always points to this CPU's cpu_local in Ring 0
+ * and KERNEL_GS_BASE holds it while in Ring 3. */
 interrupt_common:
     cld
+    /* Before pushing GPRs, saved CS is at 24(%rsp): [vec(0), err(8), rip(16), cs(24)]. */
+    testb $3, 24(%rsp)
+    jz .Lpush_all
+    swapgs
+.Lpush_all:
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -97,7 +103,7 @@ interrupt_common:
     addq $16, %rsp
     iretq
 
-/* One synchronous CPL3 invocation on the bootstrap CPU. IF is clear
+/* One synchronous CPL3 invocation on the current CPU. IF is clear
  * during transitions. RDI = private CR3, RSI = in/out Frame in kernel RAM. */
 .global user_enter
 .type user_enter, @function
@@ -115,33 +121,37 @@ user_enter:
     orq $8, %rax          /* TS: no shared FPU/SIMD state in this integer ABI */
     movq %rax, %cr0
     pushq %rsi
-    movq %rsp, .Lkernel_rsp(%rip)
+    movq %rsp, %gs:0      /* cpu_local.kernel_rsp */
     movw $0x2b, %ax
     movw %ax, %ds
     movw %ax, %es
+    swapgs                /* expose user GS=0, stash cpu_local in KERNEL_GS_BASE */
     movq %rdi, %cr3
     movq %rsi, %rsp
     jmp .Lrestore
 
 /* Unlike an interrupt gate, SYSCALL leaves RSP under user control.
- * Save the value without dereferencing it. Build the same frame as the IDT. */
+ * Swap to kernel GS_BASE first, save user RSP without dereferencing it,
+ * and build the same frame as the IDT. */
 .global syscall_entry
 .type syscall_entry, @function
 syscall_entry:
-    movq %rsp, .Luser_rsp(%rip)
-    leaq user_entry_top(%rip), %rsp
+    cld
+    swapgs
+    movq %rsp, %gs:8      /* cpu_local.user_rsp */
+    movq %gs:16, %rsp     /* cpu_local.entry_top */
     pushq $0x2b
-    pushq .Luser_rsp(%rip)
+    pushq %gs:8
     pushq %r11
     pushq $0x33
     pushq %rcx
     pushq $0
     pushq $256            /* synthetic syscall vector */
-    jmp interrupt_common
+    jmp .Lpush_all
 
 .Luser_trap:
     movq %rsp, %rsi
-    movq .Lkernel_rsp(%rip), %rsp
+    movq %gs:0, %rsp      /* cpu_local.kernel_rsp */
     popq %rdi
     popq %rax
     movq %rax, %cr0
@@ -153,7 +163,7 @@ syscall_entry:
     movw %ax, %es
     xorw %ax, %ax
     movw %ax, %fs
-    movw %ax, %gs
+    /* Do NOT reload %gs here: writing 0 to %gs clears IA32_GS_BASE. */
     movl $22, %ecx
     rep movsq
     popq %r15
@@ -164,11 +174,4 @@ syscall_entry:
     popq %rbp
     ret
 
-.bss
-.balign 16
-.Lkernel_rsp: .quad 0
-.Luser_rsp: .quad 0
-    .skip 16384
-.global user_entry_top
-user_entry_top:
 .section .note.GNU-stack,"",@progbits
