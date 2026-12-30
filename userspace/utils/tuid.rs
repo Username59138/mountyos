@@ -17,8 +17,9 @@ use libuser::{
     passwd::{find_user, ORIG_USER},
     session::{
         build_user_ns, call_tuid, encode_args, log_event, read_line_prompt, read_passwd,
-        spawn_command, wait_pid,
+        sanitize_log_field, spawn_command, wait_pid, zeroize_string,
     },
+    sha256::zeroize_bytes,
     tuid::encode_exec,
 };
 
@@ -58,7 +59,11 @@ fn run_direct_if_privileged(
         }
     };
     drop(ns);
-    log_event(&format!("[tuid] direct -> {target}: {cmd}"));
+    log_event(&format!(
+        "[tuid] direct -> {}: {}",
+        sanitize_log_field(target),
+        sanitize_log_field(cmd)
+    ));
     Some(wait_pid(pid))
 }
 
@@ -97,17 +102,21 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
         sys::exit(1);
     };
     let prompt = format!("tuid password for {target}: ");
-    let Some(password) = read_line_prompt(&stdin, &mut out, &prompt, false) else {
+    let Some(mut password) = read_line_prompt(&stdin, &mut out, &prompt, false) else {
         sys::exit(1);
     };
-    let packet = match encode_exec(&target, &password, cmd, cmd_args) {
+    let res = encode_exec(&target, &password, cmd, cmd_args);
+    zeroize_string(&mut password);
+    let mut packet = match res {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(out, "tuid: {e}");
             sys::exit(2);
         }
     };
-    match call_tuid(&packet) {
+    let call_res = call_tuid(&packet);
+    zeroize_bytes(&mut packet);
+    match call_res {
         Ok(code) => sys::exit(code),
         Err(msg) => {
             let _ = writeln!(out, "tuid: {msg}");

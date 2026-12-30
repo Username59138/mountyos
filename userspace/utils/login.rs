@@ -11,9 +11,10 @@ use alloc::format;
 use core::fmt::Write as _;
 use libmounty::{io, sys, Heap};
 use libuser::{
-    passwd::{find_user, verify_password},
+    passwd::{find_user, valid_username, verify_dummy_password, verify_password},
     session::{
-        build_user_ns, init_passwd, log_event, read_line_prompt, read_passwd, spawn_shell, wait_pid,
+        build_user_ns, init_passwd, log_event, read_passwd, sanitize_log_field, spawn_shell,
+        wait_pid, zeroize_string, LineReader,
     },
 };
 
@@ -34,21 +35,23 @@ pub extern "C" fn _start() -> ! {
         stdout,
         "MountyOS login (default account: orig, empty password)"
     );
+    let mut reader = LineReader::new(&stdin);
     loop {
-        let Some(raw_user) = read_line_prompt(&stdin, &mut stdout, "login: ", true) else {
+        let Some(raw_user) = reader.read_line(&mut stdout, "login: ", true) else {
             continue;
         };
         let user = raw_user.trim();
         if user.is_empty() {
             continue;
         }
-        let Some(password) = read_line_prompt(&stdin, &mut stdout, "password: ", false) else {
+        let Some(mut password) = reader.read_line(&mut stdout, "password: ", false) else {
             continue;
         };
 
         let table = match read_passwd() {
             Ok(t) => t,
             Err(e) => {
+                zeroize_string(&mut password);
                 let _ = writeln!(
                     stdout,
                     "login: cannot read passwd: {} ({e})",
@@ -57,13 +60,23 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
         };
-        let Some(entry) = find_user(&table, user) else {
-            log_event(&format!("[login] failed user={user}"));
+        let safe_user = sanitize_log_field(user);
+        let entry = if valid_username(user) {
+            find_user(&table, user)
+        } else {
+            None
+        };
+        let Some(entry) = entry else {
+            verify_dummy_password(&password);
+            zeroize_string(&mut password);
+            log_event(&format!("[login] failed user={safe_user}"));
             let _ = writeln!(stdout, "login incorrect");
             continue;
         };
-        if !verify_password(&entry, &password) {
-            log_event(&format!("[login] failed user={user}"));
+        let ok = verify_password(&entry, &password);
+        zeroize_string(&mut password);
+        if !ok {
+            log_event(&format!("[login] failed user={safe_user}"));
             let _ = writeln!(stdout, "login incorrect");
             continue;
         }
@@ -71,12 +84,12 @@ pub extern "C" fn _start() -> ! {
         let ns = match build_user_ns(entry.name, entry.home) {
             Ok(ns) => ns,
             Err(err) => {
-                log_event(&format!("[login] ns error user={user}: {err}"));
+                log_event(&format!("[login] ns error user={safe_user}: {err}"));
                 let _ = writeln!(stdout, "login: failed to build namespace: {err}");
                 continue;
             }
         };
-        log_event(&format!("[login] ok user={user}"));
+        log_event(&format!("[login] ok user={safe_user}"));
         let pid = match spawn_shell(&ns, entry.name, entry.home) {
             Ok(pid) => pid,
             Err(err) => {
@@ -86,7 +99,7 @@ pub extern "C" fn _start() -> ! {
         };
         drop(ns);
         let code = wait_pid(pid);
-        log_event(&format!("[login] logout user={user} code={code}"));
+        log_event(&format!("[login] logout user={safe_user} code={code}"));
     }
 }
 

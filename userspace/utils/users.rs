@@ -15,10 +15,10 @@ use libmounty::{
 use libuser::{
     mount_cfg::default_user_mount,
     passwd::{
-        encode_password_hash, find_user, parse_line, remove_user, upsert_user, valid_username,
-        ORIG_USER, PASSWD_PATH,
+        encode_password_hash, find_user, parse_line, remove_user, upsert_user, valid_password,
+        valid_username, MAX_PASSWORD_LEN, ORIG_USER, PASSWD_PATH,
     },
-    session::{log_event, prompt_new_password, read_passwd, write_file_text},
+    session::{log_event, prompt_new_password, read_passwd, write_file_text, zeroize_string},
 };
 
 #[global_allocator]
@@ -79,8 +79,17 @@ fn cmd_add(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
         let _ = writeln!(out, "users: user '{name}' already exists");
         return 1;
     }
-    let password = match pw_arg {
-        Some(p) => String::from(p),
+    let mut password = match pw_arg {
+        Some(p) => {
+            if !valid_password(p) {
+                let _ = writeln!(
+                    out,
+                    "users: invalid password (use printable ASCII, max {MAX_PASSWORD_LEN} bytes)"
+                );
+                return 2;
+            }
+            String::from(p)
+        }
         None => match prompt_new_password(out, "users", "") {
             Some(p) => p,
             None => return 1,
@@ -88,16 +97,19 @@ fn cmd_add(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
     };
     let home = format!("/users/{name}");
     if let Err(e) = ensure_dir("/users").and_then(|()| ensure_dir(&home)) {
+        zeroize_string(&mut password);
         let _ = writeln!(out, "users: mkdir {home}: {} ({e})", io::err_name(e));
         return 1;
     }
     let mount_path = format!("{home}/mount");
     let cfg = default_user_mount(name);
     if let Err(e) = write_file_text(&mount_path, &cfg) {
+        zeroize_string(&mut password);
         let _ = writeln!(out, "users: write {mount_path}: {} ({e})", io::err_name(e));
         return 1;
     }
     let hash = encode_password_hash(name, &password);
+    zeroize_string(&mut password);
     let updated = upsert_user(&table, name, &home, &hash);
     if let Err(e) = write_file_text(PASSWD_PATH, &updated) {
         let _ = writeln!(out, "users: write {PASSWD_PATH}: {} ({e})", io::err_name(e));
@@ -165,14 +177,24 @@ fn cmd_change_password(out: &mut Fd, name: &str, pw_arg: Option<&str>) -> i32 {
         return 1;
     };
     let home = String::from(entry.home);
-    let password = match pw_arg {
-        Some(p) => String::from(p),
+    let mut password = match pw_arg {
+        Some(p) => {
+            if !valid_password(p) {
+                let _ = writeln!(
+                    out,
+                    "users: invalid password (use printable ASCII, max {MAX_PASSWORD_LEN} bytes)"
+                );
+                return 2;
+            }
+            String::from(p)
+        }
         None => match prompt_new_password(out, "users", "") {
             Some(p) => p,
             None => return 1,
         },
     };
     let hash = encode_password_hash(name, &password);
+    zeroize_string(&mut password);
     let updated = upsert_user(&table, name, &home, &hash);
     if let Err(e) = write_file_text(PASSWD_PATH, &updated) {
         let _ = writeln!(out, "users: write {PASSWD_PATH}: {} ({e})", io::err_name(e));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Minimal `no_std`, `no_alloc` SHA-256 and constant-time password hashing.
+//! Minimal `no_std`, `no_alloc` SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256,
+//! constant-time comparison, and safe buffer zeroization.
 #![forbid(unsafe_code)]
 
 const K: [u32; 64] = [
@@ -78,6 +79,9 @@ impl Sha256 {
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
+        zeroize_bytes(&mut self.block);
+        self.state.fill(0);
+        core::hint::black_box(&self.state);
         out
     }
 }
@@ -144,14 +148,120 @@ pub fn to_hex(digest: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-/// Domain-separated salted password digest (`sha256("mountyos-v1:" + user + ":" + password)`).
-pub fn hash_password(user: &str, password: &str) -> [u8; 64] {
-    let mut h = Sha256::new();
-    h.update(b"mountyos-v1:");
-    h.update(user.as_bytes());
-    h.update(b":");
-    h.update(password.as_bytes());
-    to_hex(&h.finalize())
+/// Default PBKDF2-HMAC-SHA256 iteration count for password hashing.
+pub const PBKDF2_ITERS: u32 = 4096;
+/// Maximum accepted iteration count when verifying stored hashes (prevents DoS).
+pub const MAX_PBKDF2_ITERS: u32 = 100_000;
+
+/// Overwrite a byte slice with zeros and prevent dead-store elimination.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+}
+
+/// HMAC-SHA256 (`RFC 2104` / `RFC 4231`).
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let mut inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    let out = outer.finalize();
+
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_hash);
+    out
+}
+
+/// Single-block (32-byte output) PBKDF2-HMAC-SHA256 (`RFC 8018`).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    if iterations == 0 {
+        return [0u8; 32];
+    }
+    // Precompute ipad/opad once for the password key so each iteration avoids key setup.
+    let mut k_block = [0u8; 64];
+    if password.len() > 64 {
+        let hashed = sha256(password);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..password.len()].copy_from_slice(password);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(salt);
+    inner.update(&1u32.to_be_bytes());
+    let mut inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    let mut u = outer.finalize();
+    let mut dk = u;
+
+    for _ in 1..iterations {
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        inner.update(&u);
+        inner_hash = inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(&opad);
+        outer.update(&inner_hash);
+        u = outer.finalize();
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_hash);
+    zeroize_bytes(&mut u);
+    dk
+}
+
+/// Domain-separated PBKDF2-HMAC-SHA256 password digest for `user`.
+pub fn hash_password(user: &str, password: &str, iterations: u32) -> [u8; 64] {
+    // Domain salt: "mountyos-v2:" + user (max username 24 bytes => <= 36 bytes).
+    let mut salt = [0u8; 64];
+    let prefix = b"mountyos-v2:";
+    let ubytes = user.as_bytes();
+    let take = ubytes.len().min(salt.len() - prefix.len());
+    salt[..prefix.len()].copy_from_slice(prefix);
+    salt[prefix.len()..prefix.len() + take].copy_from_slice(&ubytes[..take]);
+    let mut dk = pbkdf2_hmac_sha256(
+        password.as_bytes(),
+        &salt[..prefix.len() + take],
+        iterations,
+    );
+    let hex = to_hex(&dk);
+    zeroize_bytes(&mut dk);
+    hex
 }
 
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -162,5 +272,5 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }

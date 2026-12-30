@@ -13,8 +13,11 @@ use libmounty::{
     sys, Heap,
 };
 use libuser::{
-    passwd::{encode_password_hash, find_user, upsert_user, ORIG_HOME, ORIG_USER, PASSWD_PATH},
-    session::{log_event, prompt_new_password, read_passwd, write_file_text},
+    passwd::{
+        encode_password_hash, find_user, upsert_user, valid_password, MAX_PASSWORD_LEN, ORIG_HOME,
+        ORIG_USER, PASSWD_PATH,
+    },
+    session::{log_event, prompt_new_password, read_passwd, write_file_text, zeroize_string},
 };
 
 #[global_allocator]
@@ -55,20 +58,31 @@ fn cmd_set_password(out: &mut Fd, pw: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let password = match pw {
-        Some(p) => String::from(p),
+    let mut password = match pw {
+        Some(p) => {
+            if !valid_password(p) {
+                let _ = writeln!(
+                    out,
+                    "orig: invalid password (use printable ASCII, max {MAX_PASSWORD_LEN} bytes)"
+                );
+                return 2;
+            }
+            String::from(p)
+        }
         None => match prompt_new_password(out, "orig", "orig ") {
             Some(p) => p,
             None => return 1,
         },
     };
+    let empty = password.is_empty();
     let hash = encode_password_hash(ORIG_USER, &password);
+    zeroize_string(&mut password);
     let updated = upsert_user(&table, ORIG_USER, ORIG_HOME, &hash);
     if let Err(e) = write_file_text(PASSWD_PATH, &updated) {
         let _ = writeln!(out, "orig: write {PASSWD_PATH}: {} ({e})", io::err_name(e));
         return 1;
     }
-    if password.is_empty() {
+    if empty {
         log_event("[orig] password cleared");
         let _ = writeln!(out, "orig password cleared");
     } else {

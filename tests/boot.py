@@ -109,7 +109,7 @@ def main():
                         and sent == "orig_cmds"
                         and data.count("login: ") >= 2
                     ):
-                        for line in [b"bob\n", b"a\x7fsecret\n"]:
+                        for line in [b"bob\r\n", b"a\x7fsecret\n"]:
                             vm.stdin.write(line)
                             vm.stdin.flush()
                             time.sleep(0.05)

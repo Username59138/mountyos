@@ -14,8 +14,12 @@ use libmounty::{
     sys, Heap,
 };
 use libuser::{
-    passwd::{find_user, verify_password},
-    session::{build_user_ns, init_passwd, log_event, spawn_command, spawn_shell},
+    passwd::{find_user, valid_username, verify_dummy_password, verify_password},
+    session::{
+        build_user_ns, init_passwd, log_event, read_passwd, sanitize_log_field, spawn_command,
+        spawn_shell,
+    },
+    sha256::zeroize_bytes,
     tuid::{parse_request, TuidReq, TUID_SRV},
 };
 
@@ -46,18 +50,25 @@ fn process_request(data: &[u8]) -> String {
     let Some(req) = parse_request(data) else {
         return String::from("err malformed request\n");
     };
-    let table = match init_passwd() {
+    let table = match read_passwd() {
         Ok(t) => t,
         Err(e) => return format!("err passwd error ({e})\n"),
     };
     match req {
         TuidReq::Su { target, password } => {
-            let Some(entry) = find_user(&table, target) else {
-                log_event(&format!("[su] unknown target user={target}"));
-                return String::from("err unknown user\n");
+            let safe_target = sanitize_log_field(target);
+            let entry = if valid_username(target) {
+                find_user(&table, target)
+            } else {
+                None
+            };
+            let Some(entry) = entry else {
+                verify_dummy_password(password);
+                log_event(&format!("[su] auth failed target={safe_target}"));
+                return String::from("err authentication failed\n");
             };
             if !verify_password(&entry, password) {
-                log_event(&format!("[su] auth failed target={target}"));
+                log_event(&format!("[su] auth failed target={safe_target}"));
                 return String::from("err authentication failed\n");
             }
             let ns = match build_user_ns(entry.name, entry.home) {
@@ -69,7 +80,7 @@ fn process_request(data: &[u8]) -> String {
                 Err(e) => return format!("err {e}\n"),
             };
             drop(ns);
-            log_event(&format!("[su] ok target={target} pid={pid}"));
+            log_event(&format!("[su] ok target={safe_target} pid={pid}"));
             format!("pid {pid}\n")
         }
         TuidReq::Exec {
@@ -78,12 +89,24 @@ fn process_request(data: &[u8]) -> String {
             cmd,
             args_raw,
         } => {
-            let Some(entry) = find_user(&table, target) else {
-                log_event(&format!("[tuid] unknown target user={target}"));
-                return String::from("err unknown user\n");
+            let safe_target = sanitize_log_field(target);
+            let safe_cmd = sanitize_log_field(cmd);
+            let entry = if valid_username(target) {
+                find_user(&table, target)
+            } else {
+                None
+            };
+            let Some(entry) = entry else {
+                verify_dummy_password(password);
+                log_event(&format!(
+                    "[tuid] auth failed target={safe_target} cmd={safe_cmd}"
+                ));
+                return String::from("err authentication failed\n");
             };
             if !verify_password(&entry, password) {
-                log_event(&format!("[tuid] auth failed target={target} cmd={cmd}"));
+                log_event(&format!(
+                    "[tuid] auth failed target={safe_target} cmd={safe_cmd}"
+                ));
                 return String::from("err authentication failed\n");
             }
             let ns = match build_user_ns(entry.name, entry.home) {
@@ -95,7 +118,9 @@ fn process_request(data: &[u8]) -> String {
                 Err(e) => return format!("err {e}\n"),
             };
             drop(ns);
-            log_event(&format!("[tuid] ok target={target} cmd={cmd} pid={pid}"));
+            log_event(&format!(
+                "[tuid] ok target={safe_target} cmd={safe_cmd} pid={pid}"
+            ));
             format!("pid {pid}\n")
         }
     }
@@ -188,9 +213,18 @@ pub extern "C" fn _start() -> ! {
     let mut reply_buf = [0u8; abi::MAX_IO];
     loop {
         match ep.recv(&mut packet) {
-            Ok(req) => daemon.handle(&ep, req, &mut reply_buf),
-            Err(abi::EINVAL) => continue,
-            Err(_) => sys::exit(0),
+            Ok(req) => {
+                daemon.handle(&ep, req, &mut reply_buf);
+                zeroize_bytes(&mut packet);
+            }
+            Err(abi::EINVAL) => {
+                zeroize_bytes(&mut packet);
+                continue;
+            }
+            Err(_) => {
+                zeroize_bytes(&mut packet);
+                sys::exit(0);
+            }
         }
     }
 }

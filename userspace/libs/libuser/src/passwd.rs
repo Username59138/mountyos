@@ -2,7 +2,7 @@
 //! Pure parser and mutator for `/cfg/passwd` (`name:home:hash`).
 #![forbid(unsafe_code)]
 
-use crate::sha256::{ct_eq, hash_password};
+use crate::sha256::{ct_eq, hash_password, MAX_PBKDF2_ITERS, PBKDF2_ITERS};
 
 #[cfg(feature = "alloc")]
 use alloc::{format, string::String, vec::Vec};
@@ -11,6 +11,8 @@ pub const PASSWD_PATH: &str = "/cfg/passwd";
 pub const ORIG_USER: &str = "orig";
 pub const ORIG_HOME: &str = "/orig";
 pub const DEFAULT_PASSWD: &str = "orig:/orig:\n";
+/// Maximum password length accepted by interactive prompts and account tools.
+pub const MAX_PASSWORD_LEN: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry<'a> {
@@ -28,6 +30,12 @@ pub fn valid_username(name: &str) -> bool {
     bytes
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Valid passwords: printable ASCII (`0x20..=0x7e`) up to `MAX_PASSWORD_LEN` bytes,
+/// matching what interactive `login`/`su`/`tuid` prompts can enter.
+pub fn valid_password(password: &str) -> bool {
+    password.len() <= MAX_PASSWORD_LEN && password.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
 pub fn parse_line(line: &str) -> Option<Entry<'_>> {
@@ -52,6 +60,17 @@ pub fn find_user<'a>(table: &'a str, name: &str) -> Option<Entry<'a>> {
         .find(|entry| entry.name == name)
 }
 
+/// Parse a stored `pbkdf2$<iters>$<64-hex>` hash field.
+fn parse_pbkdf2_hash(field: &str) -> Option<(u32, &str)> {
+    let rest = field.strip_prefix("pbkdf2$")?;
+    let (iter_str, hex) = rest.split_once('$')?;
+    let iters = iter_str.parse::<u32>().ok()?;
+    if iters == 0 || iters > MAX_PBKDF2_ITERS || hex.len() != 64 {
+        return None;
+    }
+    Some((iters, hex))
+}
+
 /// Verify a plaintext password against a stored entry hash.
 /// An empty hash allows an empty password (used for initial `orig` bootstrap).
 pub fn verify_password(entry: &Entry<'_>, password: &str) -> bool {
@@ -61,8 +80,18 @@ pub fn verify_password(entry: &Entry<'_>, password: &str) -> bool {
     if entry.hash == "!" {
         return false;
     }
-    let expected = hash_password(entry.name, password);
-    ct_eq(entry.hash.as_bytes(), &expected)
+    let Some((iters, hex)) = parse_pbkdf2_hash(entry.hash) else {
+        return false;
+    };
+    let expected = hash_password(entry.name, password, iters);
+    ct_eq(hex.as_bytes(), &expected)
+}
+
+/// Perform a dummy PBKDF2 computation so unknown-user authentication attempts
+/// take the same time as invalid-password attempts.
+pub fn verify_dummy_password(password: &str) {
+    let digest = hash_password("__unknown__", password, PBKDF2_ITERS);
+    core::hint::black_box(digest);
 }
 
 #[cfg(feature = "alloc")]
@@ -70,8 +99,9 @@ pub fn encode_password_hash(user: &str, password: &str) -> String {
     if password.is_empty() {
         String::new()
     } else {
-        let hex = hash_password(user, password);
-        String::from(core::str::from_utf8(&hex).unwrap_or(""))
+        let hex = hash_password(user, password, PBKDF2_ITERS);
+        let hex_str = core::str::from_utf8(&hex).unwrap_or("");
+        format!("pbkdf2${PBKDF2_ITERS}${hex_str}")
     }
 }
 

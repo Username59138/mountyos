@@ -6,7 +6,8 @@
 
 use crate::{
     mount_cfg::{parse_each, Rule},
-    passwd::{DEFAULT_PASSWD, ORIG_HOME, ORIG_USER, PASSWD_PATH},
+    passwd::{DEFAULT_PASSWD, MAX_PASSWORD_LEN, ORIG_HOME, ORIG_USER, PASSWD_PATH},
+    sha256::zeroize_bytes,
     tuid::{parse_response, TuidReply, TUID_SRV},
 };
 use alloc::{format, string::String, vec::Vec};
@@ -53,6 +54,26 @@ pub fn init_passwd() -> Result<String, isize> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Overwrite a heap `String`'s backing bytes with zeros before freeing.
+pub fn zeroize_string(s: &mut String) {
+    let mut bytes = core::mem::take(s).into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+/// Sanitize untrusted input before writing it into `/srv/log` to prevent
+/// newline / ANSI control-sequence log injection.
+pub fn sanitize_log_field(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes().take(64) {
+        if (b'!'..=b'~').contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push('?');
+        }
+    }
+    out
 }
 
 pub fn log_event(msg: &str) {
@@ -239,79 +260,129 @@ pub const fn password_indicator_finish(len: usize) -> &'static [u8] {
     }
 }
 
-/// Interactive line prompt supporting Backspace, password parity feedback
-/// (`echo = false`: empty for 0 chars, `*` for odd, `#` for even, replaced by `-` on Enter),
-/// and ignoring ANSI CSI/SS3 arrow/function escape sequences.
-pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
-    let _ = stdout.write_all(prompt.as_bytes());
-    let mut buf: Vec<u8> = Vec::new();
-    let mut byte = [0u8; 1];
-    let mut prev_cr = false;
-    loop {
-        match stdin.read(&mut byte) {
-            Ok(1) => {
-                let b = byte[0];
-                if b == b'\n' && prev_cr {
-                    prev_cr = false;
-                    continue;
-                }
-                prev_cr = b == b'\r';
-                match b {
-                    b'\r' | b'\n' => {
-                        if echo {
+/// Terminal bytes to cancel a password prompt on Ctrl+C without leaving the
+/// parity indicator behind on screen.
+pub const fn password_indicator_cancel(len: usize) -> &'static [u8] {
+    if len == 0 {
+        b"^C\n"
+    } else {
+        b"\x08 \x08^C\n"
+    }
+}
+
+/// Stateful interactive line reader that preserves CR/LF handling across
+/// consecutive prompts (e.g. `login:` followed by `password:`).
+pub struct LineReader<'a> {
+    stdin: &'a Fd,
+    prev_cr: bool,
+}
+
+impl<'a> LineReader<'a> {
+    pub const fn new(stdin: &'a Fd) -> Self {
+        Self {
+            stdin,
+            prev_cr: false,
+        }
+    }
+
+    /// Read one line with Backspace editing, password parity feedback
+    /// (`echo = false`: empty for 0 chars, `*` for odd, `#` for even, `-` on Enter),
+    /// and ANSI CSI/SS3 escape sequence skipping.
+    pub fn read_line(&mut self, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
+        let _ = stdout.write_all(prompt.as_bytes());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stdin.read(&mut byte) {
+                Ok(1) => {
+                    let b = byte[0];
+                    if b == b'\n' && self.prev_cr {
+                        self.prev_cr = false;
+                        continue;
+                    }
+                    self.prev_cr = b == b'\r';
+                    match b {
+                        b'\r' | b'\n' => {
+                            if echo {
+                                let _ = stdout.write_all(b"\n");
+                            } else {
+                                let _ = stdout.write_all(password_indicator_finish(buf.len()));
+                            }
+                            return Some(String::from_utf8(buf).unwrap_or_default());
+                        }
+                        3 => {
+                            if echo {
+                                let _ = stdout.write_all(b"^C\n");
+                            } else {
+                                let _ = stdout.write_all(password_indicator_cancel(buf.len()));
+                            }
+                            zeroize_bytes(&mut buf);
+                            return None;
+                        }
+                        4 if buf.is_empty() => {
                             let _ = stdout.write_all(b"\n");
-                        } else {
-                            let _ = stdout.write_all(password_indicator_finish(buf.len()));
+                            return None;
                         }
-                        return Some(String::from_utf8_lossy(&buf).into_owned());
-                    }
-                    3 => {
-                        let _ = stdout.write_all(b"^C\n");
-                        return None;
-                    }
-                    4 if buf.is_empty() => {
-                        let _ = stdout.write_all(b"\n");
-                        return None;
-                    }
-                    8 | 127 => {
-                        let prev = buf.len();
-                        if buf.pop().is_some() {
-                            if echo {
-                                let _ = stdout.write_all(b"\x08 \x08");
-                            } else {
-                                let _ = stdout
-                                    .write_all(password_indicator_transition(prev, buf.len()));
-                            }
-                        }
-                    }
-                    0x1b => skip_escape_seq(stdin),
-                    b' '..=b'~' => {
-                        if buf.len() < 128 {
+                        8 | 127 => {
                             let prev = buf.len();
-                            buf.push(b);
-                            if echo {
-                                let _ = stdout.write_all(&[b]);
-                            } else {
-                                let _ = stdout
-                                    .write_all(password_indicator_transition(prev, buf.len()));
+                            if buf.pop().is_some() {
+                                if echo {
+                                    let _ = stdout.write_all(b"\x08 \x08");
+                                } else {
+                                    let _ = stdout
+                                        .write_all(password_indicator_transition(prev, buf.len()));
+                                }
                             }
                         }
+                        0x1b => skip_escape_seq(self.stdin),
+                        b' '..=b'~' => {
+                            if buf.len() < MAX_PASSWORD_LEN {
+                                let prev = buf.len();
+                                buf.push(b);
+                                if echo {
+                                    let _ = stdout.write_all(&[b]);
+                                } else {
+                                    let _ = stdout
+                                        .write_all(password_indicator_transition(prev, buf.len()));
+                                }
+                            }
+                        }
+                        _ => (),
                     }
-                    _ => (),
+                }
+                _ => {
+                    zeroize_bytes(&mut buf);
+                    return None;
                 }
             }
-            _ => return None,
         }
     }
 }
 
+/// Interactive line prompt supporting Backspace, password parity feedback
+/// (`echo = false`: empty for 0 chars, `*` for odd, `#` for even, replaced by `-` on Enter),
+/// and ignoring ANSI CSI/SS3 arrow/function escape sequences.
+pub fn read_line_prompt(stdin: &Fd, stdout: &mut Fd, prompt: &str, echo: bool) -> Option<String> {
+    LineReader::new(stdin).read_line(stdout, prompt, echo)
+}
+
 pub fn prompt_new_password(out: &mut Fd, prefix: &str, label: &str) -> Option<String> {
     let stdin = io::open_stdin().ok()?;
+    let mut reader = LineReader::new(&stdin);
     let p1 = format!("new {label}password: ");
     let p2 = format!("confirm {label}password: ");
-    let pw1 = read_line_prompt(&stdin, out, &p1, false)?;
-    let pw2 = read_line_prompt(&stdin, out, &p2, false)?;
-    if pw1 != pw2 {
+    let mut pw1 = reader.read_line(out, &p1, false)?;
+    let mut pw2 = match reader.read_line(out, &p2, false) {
+        Some(p) => p,
+        None => {
+            zeroize_string(&mut pw1);
+            return None;
+        }
+    };
+    let matches = pw1 == pw2;
+    zeroize_string(&mut pw2);
+    if !matches {
+        zeroize_string(&mut pw1);
         let _ = writeln!(out, "{prefix}: passwords do not match");
         return None;
     }
