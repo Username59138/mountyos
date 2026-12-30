@@ -68,6 +68,10 @@ pub fn tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
 // Called on the interrupted thread's stack, IF=0. The stub switches RSP
 // only after this function returns. Never reclaim the current stack here.
 pub fn switch(frame: *mut Frame, exit: bool) -> *mut Frame {

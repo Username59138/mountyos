@@ -7,6 +7,7 @@ extern crate alloc;
 
 #[macro_use]
 mod console;
+mod apic;
 mod display;
 mod elf;
 mod font;
@@ -53,6 +54,7 @@ pub extern "C" fn kernel_main() -> ! {
     }
     mm::init();
     sched::init();
+    apic::init();
     let bootstrap_ns = vfs::init();
     user::init(&bootstrap_ns);
     println!();

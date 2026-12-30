@@ -216,6 +216,19 @@ impl Tasks {
                     // SAFETY: the CPU entered through IRQ0, with interrupts masked.
                     unsafe { hal::timer_eoi() };
                     sched::tick();
+                    if !crate::apic::enabled() {
+                        task.ticks += 1;
+                        if limit.is_some_and(|max| task.ticks >= max) {
+                            return Step::Stop(Stop::Timeout);
+                        }
+                        quantum -= 1;
+                        if quantum == 0 {
+                            return Step::Ran;
+                        }
+                    }
+                }
+                crate::apic::VEC_TIMER => {
+                    crate::apic::on_timer_irq();
                     task.ticks += 1;
                     if limit.is_some_and(|max| task.ticks >= max) {
                         return Step::Stop(Stop::Timeout);
@@ -225,6 +238,9 @@ impl Tasks {
                         return Step::Ran;
                     }
                 }
+                crate::apic::VEC_IPI_WAKE => crate::apic::on_wake_ipi(),
+                crate::apic::VEC_IPI_TLB => crate::apic::on_tlb_ipi(),
+                crate::apic::VEC_SPURIOUS => (),
                 33 => {
                     console::poll_keyboard();
                     // SAFETY: the CPU entered through IRQ1, with interrupts masked.

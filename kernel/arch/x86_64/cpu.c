@@ -50,9 +50,20 @@ static uint8_t bsp_emergency[3][16384] __attribute__((aligned(16)));
 static uint8_t bsp_entry_stack[16384] __attribute__((aligned(16)));
 static volatile bool percpu_ready = false;
 
-static void write_msr(uint32_t reg, uint64_t value) {
+uint64_t read_msr(uint32_t reg) {
+    uint32_t a, d;
+    __asm__ volatile ("rdmsr" : "=a"(a), "=d"(d) : "c"(reg));
+    return ((uint64_t)d << 32) | a;
+}
+
+void write_msr(uint32_t reg, uint64_t value) {
     __asm__ volatile ("wrmsr" : : "c"(reg), "a"((uint32_t)value),
                       "d"((uint32_t)(value >> 32)) : "memory");
+}
+
+bool cpu_has_apic(void) {
+    uint32_t a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (d & (1u << 9));
 }
 
 void cpu_init_tables(
@@ -181,6 +192,10 @@ void activate_root(uintptr_t root) {
 }
 void invalidate_page(uintptr_t address) {
     __asm__ volatile ("invlpg (%0)" : : "r"(address) : "memory");
+}
+void flush_tlb_all(void) {
+    uintptr_t root = active_root();
+    activate_root(root);
 }
 
 bool syscall_init(void) {

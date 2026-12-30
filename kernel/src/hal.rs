@@ -87,6 +87,10 @@ pub fn read_scancode() -> Option<u8> {
 extern "C" {
     pub fn tables_init();
     pub fn cpu_current_id() -> u32;
+    pub fn cpu_has_apic() -> bool;
+    pub fn read_msr(reg: u32) -> u64;
+    pub fn write_msr(reg: u32, value: u64);
+    pub fn flush_tlb_all();
     pub fn syscall_init() -> bool;
     pub fn user_enter(root: usize, frame: *mut crate::interrupts::Frame);
     pub fn irq_save() -> u64;

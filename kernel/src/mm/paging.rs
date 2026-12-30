@@ -8,16 +8,20 @@ use core::ptr;
 const PRESENT: usize = 1;
 const WRITE: usize = 2;
 const USER: usize = 4;
+const PWT: usize = 1 << 3;
+const PCD: usize = 1 << 4;
 const SHARED: usize = 1 << 9; // Software bit. The backing buffer owns this leaf.
 const NX: usize = 1 << 63;
 const PHYS: usize = 0x000f_ffff_ffff_f000;
 const SLOT: usize = 1 << 39;
+const MMIO_OFFSET: usize = 1 << 30; // 1 GiB into the kernel slot, above early heap.
 
 pub(super) struct Space {
     root: usize,
     pub base: usize,
     pub frames: Frames,
     heap_hint: usize,
+    mmio_next: usize,
     pub stack_floor: usize,
 }
 
@@ -50,8 +54,28 @@ impl Space {
             base,
             frames,
             heap_hint: base + PAGE,
+            mmio_next: base + MMIO_OFFSET,
             stack_floor: base + SLOT,
         }
+    }
+
+    pub fn root(&self) -> usize {
+        self.root
+    }
+
+    /// Map a 4 KiB physical MMIO page as uncacheable (`PCD | PWT | NX | SHARED`)
+    /// into the kernel slot. Never returns the physical address to the PMM.
+    pub fn map_mmio(&mut self, phys: usize) -> Option<usize> {
+        assert_eq!(phys % PAGE, 0);
+        let addr = self.mmio_next;
+        if addr + PAGE >= self.stack_floor {
+            return None;
+        }
+        self.install_leaf(self.root, addr, WRITE | NX | PWT | PCD, Some(phys))?;
+        // SAFETY: fresh leaf mapping in the active kernel PML4.
+        unsafe { hal::invalidate_page(addr) };
+        self.mmio_next = addr + PAGE;
+        Some(addr)
     }
 
     // The kernel slot and private user trees use only 4 KiB pages.

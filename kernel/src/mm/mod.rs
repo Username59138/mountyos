@@ -68,6 +68,15 @@ pub fn free_frames() -> usize {
     with_space(|vm| vm.frames.count)
 }
 
+#[allow(dead_code)]
+pub fn kernel_root() -> usize {
+    with_space(|vm| vm.root())
+}
+
+pub fn map_mmio(phys: usize) -> Option<usize> {
+    with_space(|vm| vm.map_mmio(phys))
+}
+
 // Keep a kernel stack's worth of frames available for dispatch and
 // reclamation when a user mapping runs the machine out of physical pages.
 pub(super) fn user_frames() -> usize {

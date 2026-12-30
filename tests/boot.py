@@ -201,6 +201,7 @@ def main():
             "[ok] Heap: dynamic growth, alignment and page reclamation verified",
             "[ok] PIC / PIT: IRQ0 at 100 Hz",
             "[ok] Scheduler: 2 threads preempted, stacks reclaimed",
+            "[ok] APIC: LAPIC id=",
             "[ok] VFS: RAM files, directories and handles",
             "[ok] Namespaces: delegation, CoW and revocation verified",
             "[ok] /ns: child paths, cloning and revocation verified",

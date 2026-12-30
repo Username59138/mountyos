@@ -165,6 +165,19 @@ extern "C" fn interrupt_dispatch(stack: *mut Frame) -> *mut Frame {
             unsafe { hal::timer_eoi() };
             stack
         }
+        crate::apic::VEC_TIMER => {
+            crate::apic::on_timer_irq();
+            stack
+        }
+        crate::apic::VEC_IPI_WAKE => {
+            crate::apic::on_wake_ipi();
+            stack
+        }
+        crate::apic::VEC_IPI_TLB => {
+            crate::apic::on_tlb_ipi();
+            stack
+        }
+        crate::apic::VEC_SPURIOUS => stack,
         0xf0 => crate::sched::switch(stack, true),
         _ => exception(frame),
     }
