@@ -197,6 +197,7 @@ pub struct Shell<H: Host> {
     locals: Vec<BTreeMap<String, Value>>,
     funcs: BTreeMap<String, Function>,
     pub(super) cwd: String,
+    pub(super) home: String,
     depth: usize,
 }
 
@@ -213,12 +214,20 @@ impl<H: Host> Shell<H> {
             locals: Vec::new(),
             funcs: BTreeMap::new(),
             cwd: String::from("/"),
+            home: String::from("/"),
             depth: 0,
         }
     }
 
     pub fn cwd(&self) -> &str {
         &self.cwd
+    }
+
+    pub fn set_home_and_cwd(&mut self, dir: &str) {
+        if dir.starts_with('/') {
+            self.cwd = String::from(dir);
+            self.home = String::from(dir);
+        }
     }
 
     pub fn eval_line(&mut self, input: &str, interactive: bool) -> Result<Value, String> {

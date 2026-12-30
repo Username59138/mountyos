@@ -267,11 +267,15 @@ fn repl_autoprints_expressions_and_detects_multiline() {
     assert!(!needs_more_input("echo(\"{\")"));
 
     let mut sh = Shell::new(MockHost::new());
+    sh.set_home_and_cwd("/tmp");
+    assert_eq!(sh.cwd(), "/tmp");
     sh.eval_line("2 + 2", true).unwrap();
     sh.eval_line("ls(\"/\")", true).unwrap();
     sh.eval_line("x = 10", true).unwrap();
     sh.eval_line("cd(\"/apps\")", false).unwrap();
     assert_eq!(sh.cwd(), "/apps");
+    sh.eval_line("cd()", false).unwrap();
+    assert_eq!(sh.cwd(), "/tmp");
     assert_eq!(sh.host.out, "4\n[\"apps\", \"tmp\"]\n");
     sh.host.out.clear();
     sh.eval_line("clear()", false).unwrap();

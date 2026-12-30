@@ -14,17 +14,26 @@ use libmpm::resolve::{resolve_abs_into, OsProbe, PathBuf};
 
 const LOGD_APP: &str = "/apps/logd";
 const LOG_SRV: &str = "/srv/log";
+const TUIDD_APP: &str = "/apps/tuidd";
+const TUID_SRV: &str = "/srv/tuid";
+const LOGIN_APP: &str = "/apps/login";
 const SHELL_APP: &str = "/apps/sh";
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn count_adopted_orphans(ignore_pid: Option<u64>) -> usize {
-    let mut ignore = PathBuf::<24>::new();
-    if let Some(pid) = ignore_pid {
-        let _ = write!(ignore, "{pid}");
+fn is_ignored_pid(raw: &[u8], ignored: &[Option<u64>]) -> bool {
+    for pid in ignored.iter().flatten() {
+        let mut buf = PathBuf::<24>::new();
+        if write!(buf, "{pid}").is_ok() && raw == buf.as_str().as_bytes() {
+            return true;
+        }
     }
+    false
+}
+
+fn count_adopted_orphans(ignored: &[Option<u64>]) -> usize {
     let Ok(dir) = Fd::open("/proc/sys", false) else {
         return 0;
     };
@@ -34,10 +43,7 @@ fn count_adopted_orphans(ignore_pid: Option<u64>) -> usize {
     };
     let mut orphans = 0usize;
     for raw in listing[..n].split(|&b| b == 0) {
-        if raw.is_empty()
-            || raw == b"1"
-            || (!ignore.as_str().is_empty() && raw == ignore.as_str().as_bytes())
-        {
+        if raw.is_empty() || raw == b"1" || is_ignored_pid(raw, ignored) {
             continue;
         }
         let Ok(pid_str) = core::str::from_utf8(raw) else {
@@ -85,23 +91,20 @@ fn wait_retry(stdout: &mut Fd, stdin: &Fd, msg: &str) {
     let _ = stdin.read(&mut b);
 }
 
-fn start_logd(stdout: &mut Fd) -> Option<u64> {
+fn start_daemon(stdout: &mut Fd, app: &str, name: &str, srv_path: &str) -> Option<u64> {
     let mut bin = PathBuf::<128>::new();
-    if resolve_abs_into(&mut OsProbe, LOGD_APP, &mut bin).is_err() {
+    if resolve_abs_into(&mut OsProbe, app, &mut bin).is_err() {
         return None;
     }
     let Ok(pid) = sys::spawn(bin.as_str(), abi::NS_SELF, &[]) else {
-        let _ = writeln!(stdout, "[init] failed to start {LOGD_APP}");
+        let _ = writeln!(stdout, "[init] failed to start {app}");
         return None;
     };
     let mut proc_path = PathBuf::<64>::new();
     let _ = write!(proc_path, "/proc/sys/{pid}");
     for _ in 0..512 {
-        if sys::stat(LOG_SRV).is_ok() {
-            if let Ok(fd) = Fd::open(LOG_SRV, false) {
-                let _ = fd.write_all(b"[init] boot complete\n");
-            }
-            let _ = writeln!(stdout, "[ok] init: logd serving {LOG_SRV}");
+        if sys::stat(srv_path).is_ok() {
+            let _ = writeln!(stdout, "[ok] init: {name} serving {srv_path}");
             return Some(pid);
         }
         if sys::stat(proc_path.as_str()).is_err() {
@@ -110,22 +113,22 @@ fn start_logd(stdout: &mut Fd) -> Option<u64> {
     }
     let _ = writeln!(
         stdout,
-        "[init] {LOGD_APP} (pid {pid}) did not publish {LOG_SRV}"
+        "[init] {app} (pid {pid}) did not publish {srv_path}"
     );
     Some(pid)
 }
 
-fn run_shell(stdout: &mut Fd, stdin: &Fd, logd_pid: Option<u64>) {
+fn run_session(stdout: &mut Fd, stdin: &Fd, app: &str, daemons: &[Option<u64>]) {
     let mut bin = PathBuf::<128>::new();
-    let is_app = match resolve_abs_into(&mut OsProbe, SHELL_APP, &mut bin) {
+    let is_app = match resolve_abs_into(&mut OsProbe, app, &mut bin) {
         Ok(is_app) => is_app,
         Err(_) => {
-            wait_retry(stdout, stdin, "failed to resolve /apps/sh");
+            wait_retry(stdout, stdin, "failed to resolve session app");
             return;
         }
     };
     let Ok(sh_ns) = Ns::clone_self() else {
-        wait_retry(stdout, stdin, "failed to clone namespace for /apps/sh");
+        wait_retry(stdout, stdin, "failed to clone namespace");
         return;
     };
     let _ = sh_ns.unmount("/cons");
@@ -135,7 +138,7 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd, logd_pid: Option<u64>) {
             match sys::mkdir(self_dir.as_str()) {
                 Ok(()) | Err(abi::EEXIST) => {
                     let mut base_dir = PathBuf::<128>::new();
-                    if write!(base_dir, "{SHELL_APP}/base").is_ok() {
+                    if write!(base_dir, "{app}/base").is_ok() {
                         let _ = sh_ns.mount(base_dir.as_str(), "/self/base", MountMode::Read);
                     }
                 }
@@ -147,11 +150,7 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd, logd_pid: Option<u64>) {
         Ok(pid) => pid,
         Err(err) => {
             let mut msg = PathBuf::<96>::new();
-            let _ = write!(
-                msg,
-                "failed to spawn {SHELL_APP}: {} ({err})",
-                io::err_name(err)
-            );
+            let _ = write!(msg, "failed to spawn {app}: {} ({err})", io::err_name(err));
             wait_retry(stdout, stdin, msg.as_str());
             return;
         }
@@ -163,8 +162,8 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd, logd_pid: Option<u64>) {
     let reason = core::str::from_utf8(&status[..n])
         .unwrap_or("unknown")
         .trim_end();
-    let _ = writeln!(stdout, "[init] {SHELL_APP} (pid {pid}) stopped: {reason}");
-    let orphans = count_adopted_orphans(logd_pid);
+    let _ = writeln!(stdout, "[init] {app} (pid {pid}) stopped: {reason}");
+    let orphans = count_adopted_orphans(daemons);
     if orphans > 0 {
         let _ = writeln!(stdout, "[init] supervising {orphans} adopted orphan(s)");
     }
@@ -172,7 +171,7 @@ fn run_shell(stdout: &mut Fd, stdin: &Fd, logd_pid: Option<u64>) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    for name in ["/apps", "/cfg", "/srv", "/users", "/tmp", "/io"] {
+    for name in ["/apps", "/cfg", "/srv", "/users", "/orig", "/tmp", "/io"] {
         match sys::mkdir(name) {
             Ok(()) | Err(abi::EEXIST) => (),
             Err(_) => sys::exit(1),
@@ -192,18 +191,27 @@ pub extern "C" fn _start() -> ! {
     };
 
     let _ = writeln!(stdout, "[ok] init: PID 1 running");
-    let logd_pid = start_logd(&mut stdout);
+    let logd_pid = start_daemon(&mut stdout, LOGD_APP, "logd", LOG_SRV);
+    if logd_pid.is_some() {
+        if let Ok(fd) = Fd::open(LOG_SRV, false) {
+            let _ = fd.write_all(b"[init] boot complete\n");
+        }
+    }
+    let tuidd_pid = start_daemon(&mut stdout, TUIDD_APP, "tuidd", TUID_SRV);
+    let daemons = [logd_pid, tuidd_pid];
     let _ = writeln!(stdout);
     let _ = writeln!(stdout, "MOUNTY_BOOT_OK");
 
     let mut scratch = [0u8; 64];
     loop {
-        if sys::stat(SHELL_APP).is_ok() {
-            run_shell(&mut stdout, &stdin, logd_pid);
+        if sys::stat(LOGIN_APP).is_ok() {
+            run_session(&mut stdout, &stdin, LOGIN_APP, &daemons);
+        } else if sys::stat(SHELL_APP).is_ok() {
+            run_session(&mut stdout, &stdin, SHELL_APP, &daemons);
         } else {
-            // No shell installed yet: sleep on console input while PID 1 stays alive.
+            // No login or shell installed: sleep on console input while PID 1 stays alive.
             let _ = stdin.read(&mut scratch);
-            let _ = count_adopted_orphans(logd_pid);
+            let _ = count_adopted_orphans(&daemons);
         }
     }
 }

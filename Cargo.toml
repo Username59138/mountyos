@@ -1,5 +1,11 @@
 [workspace]
-members = ["abi", "kernel", "userspace/libs/libmounty", "userspace/libs/libmpm"]
+members = [
+    "abi",
+    "kernel",
+    "userspace/libs/libmounty",
+    "userspace/libs/libmpm",
+    "userspace/libs/libuser",
+]
 resolver = "2"
 
 [workspace.package]

@@ -7,10 +7,12 @@
 MountyOS builds each process's environment from the VFS subtrees available to it. For example, a browser receives its program files at `/self/base` and one profile at `/self/data`. Userspace selects the profile, connects services and applies privacy rules.
 
 Currently implemented userspace components:
-- [libmounty](../userspace/libs/libmounty/) (`MIT`): freestanding Rust wrappers for all 17 syscalls, RAII `Fd`/`Ns`, `/io/stdin` & `/io/stdout` helpers, NUL-separated `Args` and an optional `mmap`-backed `Heap` allocator.
-- [libmpm](../userspace/libs/libmpm/) (`MIT`): resolves and launches both direct executables (e.g. `/apps/echo/base/main`) and application directories (e.g. `/apps/echo` -> `/apps/echo/base/main`, mounting `/self/base` read-only and reading optional `base/manifest` `entry`).
-- [init](../userspace/init/main.rs): persistent PID 1 that creates `/apps`, `/cfg`, `/srv`, `/users`, `/tmp` and `/io`, mounts `/cons` at `/io/stdin` (`W_READ`) and `/io/stdout` (`W_WRITE`), supervises `/apps/sh` via `libmpm` and `/proc/sys/<pid>/wait`, and adopts orphaned processes.
-- [shell](../userspace/shell/) (`/apps/sh/base/main`): interactive non-POSIX expression shell with variables, f-strings (`f"Hello, {x}!"`), `def` functions, `if`/`else`, `for`/`while`/`loop`, `/apps/...(...)` calls via `libmpm`, `output="exit-code"|"text"|"both"`, `clear()`, cursor editing and command history, plus `/apps/echo/base/main` ([echo.rs](../userspace/utils/echo.rs)).
+- [libmounty](../userspace/libs/libmounty/) (`MIT`): freestanding Rust wrappers for all 17 syscalls, RAII `Fd`/`Ns`, `/io/stdin` & `/io/stdout`, `serve` endpoint codec (`srv`), NUL-separated `Args` and an optional `mmap`-backed `Heap` allocator.
+- [libmpm](../userspace/libs/libmpm/) (`MIT`): parses `base/manifest`, resolves and launches both direct executables and application directories, and mounts `/self/base` and `/self/data` (`Direct`, `Temp`, `ReadOnly`, `Empty`).
+- [libuser](../userspace/libs/libuser/) (`MIT`): pure SHA-256 password hashing, `/cfg/passwd`, declarative `/users/<name>/mount` parser, session namespace builder and `/srv/tuid` wire protocol.
+- [init](../userspace/init/main.rs): persistent PID 1 that creates `/apps`, `/cfg`, `/srv`, `/users`, `/orig`, `/tmp`, `/io`, binds `/cons` to `/io/stdin` & `/io/stdout`, starts `logd` (`/srv/log`) and `tuidd` (`/srv/tuid`), supervises `/apps/login` and adopts orphaned processes.
+- Daemons: [logd](../userspace/daemons/logd.rs) (`/srv/log` write-only mailbox mirrored to `/cfg/log`) and [tuidd](../userspace/daemons/tuidd.rs) (`/srv/tuid` privilege-switching service for `tuid` and `su`).
+- Shell & utilities: [shell](../userspace/shell/) (`/apps/sh`), [login](../userspace/utils/login.rs), [users](../userspace/utils/users.rs), [orig](../userspace/utils/orig.rs), [tuid](../userspace/utils/tuid.rs), [su](../userspace/utils/su.rs), [mpm](../userspace/utils/mpm.rs), [echo](../userspace/utils/echo.rs), [cat](../userspace/utils/cat.rs), [wc](../userspace/utils/wc.rs), [head](../userspace/utils/head.rs) and [grep](../userspace/utils/grep.rs).
 
 User accounts, `login`, `userd`, `mpm`/`mpmd` and the remaining distribution components below are planned.
 

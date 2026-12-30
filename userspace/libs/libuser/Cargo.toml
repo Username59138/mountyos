@@ -1,0 +1,14 @@
+[package]
+name = "libuser"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[dependencies]
+libmounty = { path = "../libmounty" }
+libmpm = { path = "../libmpm", default-features = false }

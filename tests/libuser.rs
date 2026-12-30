@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use libuser::{
+    mount_cfg::{default_user_mount, parse_each, ParseError, Rule},
+    passwd::{
+        encode_password_hash, find_user, remove_user, upsert_user, valid_username, verify_password,
+        DEFAULT_PASSWD,
+    },
+    sha256::{sha256, to_hex},
+    tuid::{encode_exec, encode_su, parse_request, parse_response, TuidReq},
+    MountMode,
+};
+
+#[test]
+fn sha256_matches_nist_vectors() {
+    assert_eq!(
+        core::str::from_utf8(&to_hex(&sha256(b""))).unwrap(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        core::str::from_utf8(&to_hex(&sha256(b"abc"))).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn passwd_table_add_verify_change_and_remove() {
+    assert!(valid_username("bob"));
+    assert!(valid_username("alice_1-dev"));
+    assert!(!valid_username(""));
+    assert!(!valid_username("1bob"));
+    assert!(!valid_username("Bob"));
+    assert!(!valid_username("../bob"));
+
+    let orig = find_user(DEFAULT_PASSWD, "orig").unwrap();
+    assert_eq!(orig.home, "/orig");
+    assert!(verify_password(&orig, ""));
+    assert!(!verify_password(&orig, "wrong"));
+
+    let hash = encode_password_hash("bob", "secret");
+    let tbl = upsert_user(DEFAULT_PASSWD, "bob", "/users/bob", &hash);
+    let bob = find_user(&tbl, "bob").unwrap();
+    assert!(verify_password(&bob, "secret"));
+    assert!(!verify_password(&bob, "wrong"));
+    assert!(!verify_password(&bob, ""));
+
+    let hash2 = encode_password_hash("bob", "newpw");
+    let tbl2 = upsert_user(&tbl, "bob", "/users/bob", &hash2);
+    let bob2 = find_user(&tbl2, "bob").unwrap();
+    assert!(verify_password(&bob2, "newpw"));
+    assert!(!verify_password(&bob2, "secret"));
+
+    let (tbl3, removed) = remove_user(&tbl2, "bob");
+    assert!(removed);
+    assert!(find_user(&tbl3, "bob").is_none());
+    assert!(find_user(&tbl3, "orig").is_some());
+}
+
+#[test]
+fn mount_config_parses_default_and_rejects_traversal() {
+    let cfg = default_user_mount("bob");
+    let mut saw_mount_ro = false;
+    parse_each(&cfg, |rule| {
+        if rule
+            == (Rule::Mount {
+                src: "/users/bob/mount",
+                dst: "/users/bob/mount",
+                mode: MountMode::Read,
+            })
+        {
+            saw_mount_ro = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(saw_mount_ro);
+
+    assert_eq!(
+        parse_each("mount /users/../cfg /x read\n", |_| Ok(())),
+        Err(ParseError { line: 1 })
+    );
+    assert_eq!(
+        parse_each("mkdir /ok\nbadop /x\n", |_| Ok(())),
+        Err(ParseError { line: 2 })
+    );
+}
+
+#[test]
+fn tuid_protocol_round_trips() {
+    let su_pkt = encode_su("orig", "pw").unwrap();
+    assert_eq!(
+        parse_request(&su_pkt),
+        Some(TuidReq::Su {
+            target: "orig",
+            password: "pw",
+        })
+    );
+    let exec_pkt = encode_exec("orig", "pw", "users", &[String::from("list")]).unwrap();
+    assert_eq!(
+        parse_request(&exec_pkt),
+        Some(TuidReq::Exec {
+            target: "orig",
+            password: "pw",
+            cmd: "users",
+            args_raw: b"list\0",
+        })
+    );
+    assert_eq!(parse_response("ok 0\n"), Ok(0));
+    assert_eq!(parse_response("ok 7\n"), Ok(7));
+    assert_eq!(parse_response("err bad password\n"), Err("bad password"));
+}

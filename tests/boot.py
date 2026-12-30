@@ -56,7 +56,17 @@ def main():
                         vm.stdin.write(b"tty\t0\r\nHello!\x7f?\r\x04")
                         vm.stdin.flush()
                         sent = True
-                    if args.shell and not sent and "MountyOS sh" in data and "> " in data:
+                    if args.shell and not sent and "login: " in data:
+                        for line in [b"orig\n", b"\n"]:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            time.sleep(0.05)
+                        sent = "orig_login"
+                    if (
+                        args.shell
+                        and sent == "orig_login"
+                        and "orig:/orig> " in data
+                    ):
                         lines = [
                             b'to_hello = "world"\n',
                             b'def hello(x) { return f"Hello, {x}!" }\n',
@@ -81,6 +91,9 @@ def main():
                             b'h = /apps/head("-n", "1", "/tmp/lines")\n',
                             b'g = /apps/grep("-i", "-n", "gamma", "/tmp/lines")\n',
                             b'echo(f"wc=[{w}] head=[{h}] grep=[{g}]")\n',
+                            b'orig("status")\n',
+                            b'users("add", "bob", "secret")\n',
+                            b'users("list")\n',
                             b'clear()\n',
                             b'echo("ac")\x1b[D\x1b[D\x1b[Db\n',
                             b'exit(0)\n',
@@ -89,12 +102,49 @@ def main():
                             vm.stdin.write(line)
                             vm.stdin.flush()
                             time.sleep(0.05)
-                        sent = "first"
+                        sent = "orig_cmds"
                     if (
                         args.shell
-                        and sent == "first"
-                        and "[init] /apps/sh (pid 3) stopped: exit 0" in data
-                        and data.count("MountyOS sh") >= 2
+                        and sent == "orig_cmds"
+                        and data.count("login: ") >= 2
+                    ):
+                        for line in [b"bob\n", b"secret\n"]:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            time.sleep(0.05)
+                        sent = "bob_login"
+                    if (
+                        args.shell
+                        and sent == "bob_login"
+                        and "bob:/users/bob> " in data
+                    ):
+                        lines = [
+                            b'cat("/users/bob/mount")\n',
+                            b'write("/users/bob/mount", "hack")\n',
+                            b'stat("/cfg/passwd")\n',
+                            b'tuid("orig", "status")\n',
+                            b'\n',
+                            b'exit(0)\n',
+                        ]
+                        for line in lines:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            time.sleep(0.08)
+                        sent = "bob_cmds"
+                    if (
+                        args.shell
+                        and sent == "bob_cmds"
+                        and data.count("login: ") >= 3
+                    ):
+                        for line in [b"orig\n", b"\n"]:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            time.sleep(0.05)
+                        sent = "relogin"
+                    if (
+                        args.shell
+                        and sent == "relogin"
+                        and data.count("orig:/orig> ") >= 2
                     ):
                         vm.stdin.write(b'echo("SHELL_TEST_DONE")\n')
                         vm.stdin.flush()
@@ -148,6 +198,7 @@ def main():
                 "[ok] initramfs: unpacked ",
                 "[ok] init: PID 1 running",
                 "[ok] init: logd serving /srv/log",
+                "[ok] init: tuidd serving /srv/tuid",
             ])
         if args.ram=="16M":
             markers.append("[ok] Large mmap: ENOMEM and recovery verified")
@@ -170,9 +221,15 @@ def main():
             "id:     org.mountyos.echo",
             "mpm_ok",
             "wc=[3 3 17 /tmp/lines] head=[alpha] grep=[3:GAMMA]",
+            "account:  orig",
+            "created user 'bob'",
+            "bob\t/users/bob",
+            "bob:/users/bob> ",
+            "mount /users/bob/mount /users/bob/mount read",
+            "open: EACCES (-13)",
+            "stat: ENOENT (-2)",
             "\x1b[2J\x1b[H",
             "abc",
-            "[init] /apps/sh (pid 3) stopped: exit 0",
             "SHELL_TEST_DONE",
         ])
     if forbidden in data or not all(message in data for message in markers):

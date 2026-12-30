@@ -12,6 +12,7 @@ use core::fmt::Write as _;
 use lang::{ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo};
 use libmounty::{
     abi,
+    args::Args,
     io::{self, Fd},
     sys, Heap, MountMode,
 };
@@ -487,7 +488,27 @@ fn read_line(
 }
 
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
+    // SAFETY: kernel passes a valid NUL-separated argument block on the stack.
+    let mut args = unsafe { Args::from_raw(argc, ptr, len) };
+    let mut start_cwd: Option<String> = None;
+    let mut user_name: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--cwd" => {
+                if let Some(d) = args.next() {
+                    start_cwd = Some(String::from(d));
+                }
+            }
+            "--user" => {
+                if let Some(u) = args.next() {
+                    user_name = Some(String::from(u));
+                }
+            }
+            _ => (),
+        }
+    }
+
     let Ok(stdin) = io::open_stdin() else {
         sys::exit(1);
     };
@@ -497,6 +518,11 @@ pub extern "C" fn _start() -> ! {
     let _ = writeln!(stdout, "MountyOS sh (type help() for commands)");
 
     let mut shell = Shell::new(OsHost::new(stdout));
+    if let Some(dir) = &start_cwd {
+        if sys::stat(dir).is_ok() {
+            shell.set_home_and_cwd(dir);
+        }
+    }
     let mut history: Vec<String> = Vec::new();
     let mut pending = String::new();
     let mut line = String::new();
@@ -504,7 +530,11 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         let prompt = if pending.is_empty() {
-            format!("{}> ", shell.cwd())
+            if let Some(u) = &user_name {
+                format!("{u}:{}> ", shell.cwd())
+            } else {
+                format!("{}> ", shell.cwd())
+            }
         } else {
             String::from(".. ")
         };

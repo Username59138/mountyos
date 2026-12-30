@@ -6,7 +6,15 @@
 
 `/apps/sh` is an interactive, non-POSIX, expression-oriented shell for MountyOS. Because MountyOS has no POSIX layer, Unix identity bits, or `fork`/`pipe` model, `sh` uses function-call syntax (`name(arg1, arg2, key=val)`) and exposes VFS, namespace, and process operations directly.
 
-Run `make run` to boot into `/apps/sh`. You can type in either the QEMU framebuffer window (PS/2 keyboard) or the host terminal (COM1 serial). If `/apps/sh` exits, PID 1 (`init`) automatically restarts it.
+Run `make run` to boot into `login:` (default account: `orig`, empty password). You can type in either the QEMU framebuffer window (PS/2 keyboard) or the host terminal (COM1 serial). Regular users can be created with `users("add", "bob")` and receive isolated namespaces built from `/users/<name>/mount` (mounted read-only inside the user session).
+
+### Installed Applications (`/apps`)
+- `sh`, `login`, `logd` (`/srv/log`), `tuidd` (`/srv/tuid`)
+- `mpm` (`list`, `info <app>`, `run [-t|-e|-r] [-d <dir>] <app> [args...]`)
+- `users` (`list`, `add <name> [pw]`, `del <name>`, `change-password <name> [pw]`)
+- `orig` (`status`, `change-password [pw]`, `clear-password`)
+- `tuid` (`[-u <user>] <cmd> [args...]`) and `su` (`[user]`)
+- `echo`, `cat`, `wc`, `head`, `grep`
 
 ---
 

@@ -61,6 +61,17 @@ build/user/liblibmpm.rlib: $(MPM_SRCS) build/user/liblibmounty.rlib
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
 	    userspace/libs/libmpm/src/lib.rs -o $@
 
+USER_LIB_SRCS := userspace/libs/libuser/src/lib.rs userspace/libs/libuser/src/sha256.rs \
+    userspace/libs/libuser/src/passwd.rs userspace/libs/libuser/src/mount_cfg.rs \
+    userspace/libs/libuser/src/tuid.rs userspace/libs/libuser/src/session.rs
+
+build/user/liblibuser.rlib: $(USER_LIB_SRCS) build/user/liblibmounty.rlib build/user/liblibmpm_core.rlib
+	mkdir -p build/user
+	rustc $(USER_FLAGS) --cfg 'feature="alloc"' --crate-name libuser --crate-type rlib \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libmpm=build/user/liblibmpm_core.rlib \
+	    userspace/libs/libuser/src/lib.rs -o $@
+
 build/init: userspace/init/main.rs build/user/liblibmounty.rlib build/user/liblibmpm_core.rlib abi/user.ld rust-toolchain.toml
 	mkdir -p build
 	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
@@ -131,9 +142,57 @@ build/grep: userspace/utils/grep.rs build/user/liblibmounty.rlib abi/user.ld rus
 	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
 	    userspace/utils/grep.rs -o build/grep
 
-APPS := sh echo logd mpm cat wc head grep
+build/tuidd: userspace/daemons/tuidd.rs build/user/liblibmounty.rlib build/user/liblibmpm.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libmpm=build/user/liblibmpm.rlib --extern libuser=build/user/liblibuser.rlib \
+	    userspace/daemons/tuidd.rs -o build/tuidd
 
-build/initramfs.tar: build/init build/sh build/echo build/logd build/mpm build/cat build/wc build/head build/grep
+build/login: userspace/utils/login.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libuser=build/user/liblibuser.rlib \
+	    userspace/utils/login.rs -o build/login
+
+build/users: userspace/utils/users.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libuser=build/user/liblibuser.rlib \
+	    userspace/utils/users.rs -o build/users
+
+build/orig: userspace/utils/orig.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libuser=build/user/liblibuser.rlib \
+	    userspace/utils/orig.rs -o build/orig
+
+build/tuid: userspace/utils/tuid.rs build/user/liblibmounty.rlib build/user/liblibmpm.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libmpm=build/user/liblibmpm.rlib --extern libuser=build/user/liblibuser.rlib \
+	    userspace/utils/tuid.rs -o build/tuid
+
+build/su: userspace/utils/su.rs build/user/liblibmounty.rlib build/user/liblibuser.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    --extern libuser=build/user/liblibuser.rlib \
+	    userspace/utils/su.rs -o build/su
+
+APPS := sh echo logd tuidd mpm cat wc head grep login users orig tuid su
+
+build/initramfs.tar: build/init build/sh build/echo build/logd build/tuidd build/mpm build/cat build/wc build/head build/grep build/login build/users build/orig build/tuid build/su
 	rm -rf build/initramfs
 	mkdir -p build/initramfs
 	cp build/init build/initramfs/init
@@ -160,7 +219,7 @@ image: kernel build/initramfs.tar
 run: image
 	$(QEMU) -m 256M -cdrom $(ISO) -boot d -serial stdio -nic none -no-reboot
 
-test: image test-vfs test-elf test-tar test-libmounty test-libmpm test-shell-lang
+test: image test-vfs test-elf test-tar test-libmounty test-libmpm test-libuser test-shell-lang
 	rustc --edition 2021 --test tests/terminal.rs -o build/terminal-tests
 	build/terminal-tests
 	python3 tests/boot.py $(ISO) --qemu $(QEMU)
@@ -180,9 +239,11 @@ test-exceptions:
 
 STANDALONE_RS := userspace/init/main.rs $(SHELL_SRCS) userspace/utils/echo.rs \
     userspace/utils/mpm.rs userspace/utils/cat.rs userspace/utils/wc.rs \
-    userspace/utils/head.rs userspace/utils/grep.rs userspace/daemons/logd.rs \
-    tests/elf.rs tests/libmounty.rs tests/libmpm.rs tests/ring3.rs tests/shell.rs tests/tar.rs \
-    tests/terminal.rs tests/vfs.rs
+    userspace/utils/head.rs userspace/utils/grep.rs userspace/utils/login.rs \
+    userspace/utils/users.rs userspace/utils/orig.rs userspace/utils/tuid.rs \
+    userspace/utils/su.rs userspace/daemons/logd.rs userspace/daemons/tuidd.rs \
+    tests/elf.rs tests/libmounty.rs tests/libmpm.rs tests/libuser.rs tests/ring3.rs \
+    tests/shell.rs tests/tar.rs tests/terminal.rs tests/vfs.rs
 
 fmt-check:
 	cargo fmt --all -- --check
@@ -211,7 +272,7 @@ test-vfs:
 	rustc --edition 2021 --test tests/vfs.rs --extern mounty_abi=build/libmounty_abi.rlib -o build/vfs-tests
 	build/vfs-tests
 
-.PHONY: test-elf test-tar test-libmounty test-libmpm test-shell-lang
+.PHONY: test-elf test-tar test-libmounty test-libmpm test-libuser test-shell-lang
 test-elf:
 	mkdir -p build
 	rustc --edition 2021 --test tests/elf.rs -o build/elf-tests
@@ -244,6 +305,23 @@ test-libmpm:
 	rustc --edition 2021 --test tests/libmpm.rs -L dependency=build \
 	    --extern libmpm=build/liblibmpm.rlib -o build/libmpm-tests
 	build/libmpm-tests
+
+test-libuser:
+	mkdir -p build
+	rustc --edition 2021 --crate-name mounty_abi --crate-type rlib abi/src/lib.rs -o build/libmounty_abi.rlib
+	rustc --edition 2021 --crate-name libmounty --crate-type rlib \
+	    --extern mounty_abi=build/libmounty_abi.rlib \
+	    userspace/libs/libmounty/src/lib.rs -o build/liblibmounty.rlib
+	rustc --edition 2021 --crate-name libmpm --crate-type rlib \
+	    -L dependency=build --extern libmounty=build/liblibmounty.rlib \
+	    userspace/libs/libmpm/src/lib.rs -o build/liblibmpm_core.rlib
+	rustc --edition 2021 --cfg 'feature="alloc"' --crate-name libuser --crate-type rlib \
+	    -L dependency=build --extern libmounty=build/liblibmounty.rlib \
+	    --extern libmpm=build/liblibmpm_core.rlib \
+	    userspace/libs/libuser/src/lib.rs -o build/liblibuser.rlib
+	rustc --edition 2021 --test tests/libuser.rs -L dependency=build \
+	    --extern libuser=build/liblibuser.rlib -o build/libuser-tests
+	build/libuser-tests
 
 test-shell-lang:
 	mkdir -p build

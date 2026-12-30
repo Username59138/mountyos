@@ -115,7 +115,7 @@ impl<H: Host> Shell<H> {
             "cd" => {
                 check_no_kwargs(name, kwargs)?;
                 let target = match args {
-                    [] => String::from("/"),
+                    [] => self.home.clone(),
                     [Value::Str(p)] => self.resolve_path(p)?,
                     _ => return Err(String::from("cd() expects 0 or 1 path string")),
                 };
