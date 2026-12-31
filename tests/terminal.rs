@@ -103,3 +103,17 @@ fn ansi_clear_cursor_motion_and_erase_eol() {
     // Esc inside an incomplete CSI starts a fresh escape sequence cleanly.
     assert_eq!(render("old\x1b[1\x1b[2J\x1b[Hnew"), render("new"));
 }
+
+#[test]
+fn ansi_sgr_colors_and_reset() {
+    let colored = render("\x1b[1;92mA\x1b[0mB");
+    let plain = render("AB");
+    // 'A' is drawn in MINT (differs from SNOW), while 'B' after reset matches plain SNOW.
+    assert_ne!(colored, plain);
+    for y in 40..47 {
+        assert_ne!(colored[y][12..17], plain[y][12..17]);
+        assert_eq!(colored[y][18..23], plain[y][18..23]);
+    }
+    // Empty SGR (`\x1b[m`) also resets color to default SNOW.
+    assert_eq!(render("\x1b[96m\x1b[mAB"), plain);
+}

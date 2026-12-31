@@ -172,7 +172,7 @@ tuid("orig", "status")
 Run `make run` (defaults to `SMP=2`, override with `make run SMP=4`) to boot into `login:`
 (type `orig` and press Enter for the empty password, directly in the QEMU window or host terminal).
 See [docs/SHELL.md](docs/SHELL.md) for the full language syntax, installed `/apps` utilities
-(`mpm`, `sysinfo`, `users`, `orig`, `tuid`, `su`, `cat`, `wc`, `head`, `grep`), built-ins and keybindings.
+(`mpm`, `sysinfo`, `mountyfetch`, `users`, `orig`, `tuid`, `su`, `cat`, `wc`, `head`, `grep`), built-ins and keybindings.
 Run `make tty` to build the standalone diagnostic `build/tty.iso` serial echo image.
 
 ### Kernel panic

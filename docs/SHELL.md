@@ -14,7 +14,7 @@ Run `make run` to boot into `login:` (default account: `orig`, empty password). 
 - `users` (`list`, `add <name> [pw]`, `del <name>`, `change-password <name> [pw]`)
 - `orig` (`status`, `change-password [pw]`, `clear-password`)
 - `tuid` (`[-u <user>] <cmd> [args...]`) and `su` (`[user]`)
-- `echo`, `cat`, `sysinfo`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")` or `stdin="file"`)
+- `echo`, `cat`, `sysinfo`, `mountyfetch`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")` or `stdin="file"`)
 
 ---
 

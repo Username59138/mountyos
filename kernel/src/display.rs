@@ -14,7 +14,7 @@ enum Esc {
     Plain,
     Esc,
     Csi {
-        params: [u16; 2],
+        params: [u16; 4],
         count: usize,
         cur: u16,
         has_digit: bool,
@@ -144,11 +144,42 @@ impl Tty {
         self.col += 1;
     }
 
-    fn apply_csi(&mut self, params: [u16; 2], count: usize, cmd: char) {
+    fn apply_sgr(&mut self, params: [u16; 4], count: usize) {
+        if count == 0 {
+            self.color = SNOW;
+            return;
+        }
+        for &code in &params[..count] {
+            match code {
+                0 | 39 => self.color = SNOW,
+                1 => (),
+                30 => self.color = 0x3b4d63,
+                31 => self.color = 0xe0606b,
+                32 => self.color = 0x45c49e,
+                33 => self.color = 0xe5c07b,
+                34 => self.color = 0x4e8ef7,
+                35 => self.color = 0xc678dd,
+                36 => self.color = 0x4cc9d8,
+                37 => self.color = 0xcad6e8,
+                90 => self.color = 0x6b7f99,
+                91 => self.color = RED,
+                92 => self.color = MINT,
+                93 => self.color = 0xffdf85,
+                94 => self.color = 0x7cb3ff,
+                95 => self.color = 0xe09cff,
+                96 => self.color = 0x7ce8f5,
+                97 => self.color = 0xffffff,
+                _ => (),
+            }
+        }
+    }
+
+    fn apply_csi(&mut self, params: [u16; 4], count: usize, cmd: char) {
         let p0 = if count > 0 { params[0] as u32 } else { 0 };
         let p1 = if count > 1 { params[1] as u32 } else { 0 };
         let step = p0.max(1);
         match cmd {
+            'm' => self.apply_sgr(params, count),
             'J' => match p0 {
                 0 => self.clear_to_eos(),
                 2 => self.clear_screen(),
@@ -197,7 +228,7 @@ impl Tty {
             Esc::Esc => match ch {
                 '[' => {
                     self.esc = Esc::Csi {
-                        params: [0; 2],
+                        params: [0; 4],
                         count: 0,
                         cur: 0,
                         has_digit: false,
