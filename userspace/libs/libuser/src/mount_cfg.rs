@@ -132,6 +132,7 @@ mount /apps /apps read
 mount /users/{name} /users/{name} write
 mount /users/{name}/mount /users/{name}/mount read
 mount /proc/sys /proc/sys read
+mount /sys /sys read
 mount /srv/log /srv/log write
 mount /srv/tuid /srv/tuid write
 mount /ns /ns write

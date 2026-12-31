@@ -728,6 +728,7 @@ pub fn launch_init(ns: &Namespace) -> ! {
     let sys = vfs::Group::new();
     ns.create("/proc", Kind::Dir).unwrap();
     sys.publish(ns, "/proc/sys").unwrap();
+    ns.sysfs("/sys").unwrap();
     ns.console("/cons").unwrap();
     let count = unpack_initramfs(ns, archive);
     console::ok();

@@ -21,6 +21,7 @@ pub(super) enum Backend {
     Ram,
     Ns,
     Proc,
+    Sys,
     Cons,
     Service(u64),
 }
@@ -172,6 +173,29 @@ impl Mount {
 
     pub fn root_proc(state: Rc<RefCell<super::procfs::State>>) -> Rc<Self> {
         Self::root_with(Backend::Proc, Kind::Dir, Some(state))
+    }
+
+    pub fn root_sys() -> Rc<Self> {
+        let base = Self::new(None, Some(Mode::Read), Backend::Sys, None);
+        let root = Node::new(Kind::Dir);
+        let id = root.id.clone();
+        {
+            let mut layer = base.layer.borrow_mut();
+            layer.set("", Some(root), false);
+            for path in super::sysfs::ENTRIES {
+                layer.set(path, Some(Node::new(Kind::File)), false);
+            }
+        }
+        Self::new(
+            Some(Source {
+                grant: base,
+                path: String::new(),
+                id,
+            }),
+            None,
+            Backend::Sys,
+            None,
+        )
     }
 
     pub fn proc_state(&self) -> Option<&Rc<RefCell<super::procfs::State>>> {

@@ -36,7 +36,7 @@ const uint8_t *boot_module(size_t *size) {
     return file->address;
 }
 
-enum { COM1 = 0x3f8, KBD_DATA = 0x60, KBD_STATUS = 0x64 };
+enum { COM1 = 0x3f8, KBD_DATA = 0x60, KBD_STATUS = 0x64, CMOS_ADDR = 0x70, CMOS_DATA = 0x71 };
 
 static inline void outb(uint16_t port, uint8_t value) {
     __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
@@ -46,6 +46,94 @@ static inline uint8_t inb(uint16_t port) {
     uint8_t value;
     __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"(port));
     return value;
+}
+
+static uint8_t cmos_read(uint8_t reg) {
+    outb(CMOS_ADDR, reg & 0x7f);
+    return inb(CMOS_DATA);
+}
+
+static bool rtc_uip(void) {
+    return (cmos_read(0x0a) & 0x80) != 0;
+}
+
+static bool valid_bcd(uint8_t v) {
+    return (v & 0x0f) <= 9 && (v >> 4) <= 9;
+}
+
+static uint8_t bcd_to_bin(uint8_t v) {
+    return (uint8_t)((v & 0x0f) + ((v >> 4) * 10));
+}
+
+bool rtc_read(
+    uint16_t *year, uint8_t *month, uint8_t *day,
+    uint8_t *hour, uint8_t *min, uint8_t *sec
+) {
+    if (!year || !month || !day || !hour || !min || !sec) return false;
+    uint8_t s = 0, m = 0, h = 0, d = 0, mo = 0, y = 0, c = 0, reg_b = 0;
+    bool synced = false;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        for (unsigned i = 0; i < 100000 && rtc_uip(); ++i) {}
+        if (rtc_uip()) return false;
+        uint8_t s1 = cmos_read(0x00), m1 = cmos_read(0x02), h1 = cmos_read(0x04);
+        uint8_t d1 = cmos_read(0x07), mo1 = cmos_read(0x08), y1 = cmos_read(0x09);
+        uint8_t c1 = cmos_read(0x32), b1 = cmos_read(0x0b);
+        if (b1 == 0xff && s1 == 0xff && m1 == 0xff) return false;
+
+        for (unsigned i = 0; i < 100000 && rtc_uip(); ++i) {}
+        if (rtc_uip()) return false;
+        uint8_t s2 = cmos_read(0x00), m2 = cmos_read(0x02), h2 = cmos_read(0x04);
+        uint8_t d2 = cmos_read(0x07), mo2 = cmos_read(0x08), y2 = cmos_read(0x09);
+        uint8_t c2 = cmos_read(0x32), b2 = cmos_read(0x0b);
+        if (s1 == s2 && m1 == m2 && h1 == h2 && d1 == d2
+            && mo1 == mo2 && y1 == y2 && c1 == c2 && b1 == b2) {
+            s = s1; m = m1; h = h1; d = d1; mo = mo1; y = y1; c = c1; reg_b = b1;
+            synced = true;
+            break;
+        }
+    }
+    if (!synced) return false;
+
+    bool binary = (reg_b & 0x04) != 0;
+    bool mode24 = (reg_b & 0x02) != 0;
+    bool pm = !mode24 && (h & 0x80) != 0;
+    uint8_t raw_h = h & 0x7f;
+
+    if (!binary) {
+        if (!valid_bcd(s) || !valid_bcd(m) || !valid_bcd(raw_h)
+            || !valid_bcd(d) || !valid_bcd(mo) || !valid_bcd(y))
+            return false;
+        s = bcd_to_bin(s);
+        m = bcd_to_bin(m);
+        raw_h = bcd_to_bin(raw_h);
+        d = bcd_to_bin(d);
+        mo = bcd_to_bin(mo);
+        y = bcd_to_bin(y);
+        c = (c != 0 && valid_bcd(c)) ? bcd_to_bin(c) : 0;
+    }
+
+    if (!mode24) {
+        if (raw_h < 1 || raw_h > 12) return false;
+        h = pm ? (raw_h == 12 ? 12 : (uint8_t)(raw_h + 12))
+               : (raw_h == 12 ? 0 : raw_h);
+    } else {
+        h = raw_h;
+    }
+
+    uint16_t full_year = (c >= 19 && c <= 99)
+        ? (uint16_t)((uint16_t)c * 100u + y)
+        : (uint16_t)(y >= 70 ? 1900u + y : 2000u + y);
+
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || m > 59 || s > 59)
+        return false;
+
+    *year = full_year;
+    *month = mo;
+    *day = d;
+    *hour = h;
+    *min = m;
+    *sec = s;
+    return true;
 }
 
 void serial_init(void) {

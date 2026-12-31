@@ -648,3 +648,62 @@ fn mount_table_amplification_is_bounded() {
         "expected mount amplification to hit Error::Limit"
     );
 }
+
+#[test]
+fn sysfs_is_readonly_delegatable_and_revocable() {
+    let root = Namespace::new();
+    root.sysfs("/sys").unwrap();
+    assert_eq!(
+        root.open("/sys").unwrap().readdir().unwrap(),
+        ["cpu", "mem", "time", "uptime", "version"]
+    );
+    let st = root.stat("/sys").unwrap();
+    assert_eq!(st.kind, Dir);
+    assert_eq!(st.mode, Read);
+
+    let time_st = root.stat("/sys/time").unwrap();
+    assert_eq!(time_st.kind, File);
+    assert_eq!(time_st.mode, Read);
+    assert_eq!(get(&root, "/sys/time"), b"2027-01-01 00:00:00 UTC\n");
+    assert_eq!(get(&root, "/sys/version"), b"MountyOS 0.0.1 (x86_64)\n");
+    assert_eq!(get(&root, "/sys/cpu"), b"online 4\nmax 16\napic xapic\n");
+    assert_eq!(get(&root, "/sys/uptime"), b"ticks 1234\nseconds 12.34\n");
+
+    // Partial chunked reads work consistently from the handle snapshot.
+    let mut fd = root.open("/sys/time").unwrap();
+    let mut chunk = [0u8; 4];
+    assert_eq!(fd.read(&mut chunk), Ok(4));
+    assert_eq!(&chunk, b"2027");
+    assert_eq!(fd.write(b"nope"), Err(Access));
+
+    // Read-only, non-RAM invariants: cannot create, remove, write, overlay, or sub-path mount.
+    assert_eq!(root.create("/sys/extra", File), Err(Access));
+    assert_eq!(root.remove("/sys/time"), Err(Access));
+    let child = Namespace::new();
+    assert_eq!(root.mount(&child, "/sys", "/sys", Write), Err(Access));
+    assert_eq!(root.mount(&child, "/sys", "/sys", Ram), Err(Access));
+    assert_eq!(root.mount(&child, "/sys/time", "/time", Read), Err(Access));
+
+    // Read-only delegation succeeds, and masking or unmounting revokes open handles.
+    root.mount(&child, "/sys", "/sys", Read).unwrap();
+    let mut child_fd = child.open("/sys/time").unwrap();
+    assert_eq!(child_fd.read(&mut chunk), Ok(4));
+    assert_eq!(&chunk, b"2027");
+
+    child.unmount("/sys/time").unwrap();
+    assert_eq!(child.stat("/sys/time"), Err(NotFound));
+    assert_eq!(child_fd.read(&mut chunk), Err(Access));
+    assert_eq!(
+        child.open("/sys").unwrap().readdir().unwrap(),
+        ["cpu", "mem", "uptime", "version"]
+    );
+    // Original namespace is unaffected by child's local mask.
+    assert!(root.stat("/sys/time").is_ok());
+
+    // Revoking parent mount invalidates child too.
+    let mut child_cpu = child.open("/sys/cpu").unwrap();
+    root.unmount("/sys").unwrap();
+    assert_eq!(child.stat("/sys/cpu"), Err(NotFound));
+    assert_eq!(child_cpu.read(&mut chunk), Err(Access));
+    assert_eq!(fd.read(&mut chunk), Err(Access));
+}

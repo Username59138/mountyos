@@ -13,6 +13,14 @@ extern "C" {
     fn screen_scroll(top: u32, end: u32, rows: u32, bg: u32);
     fn serial_read() -> i32;
     fn kbd_read() -> i32;
+    fn rtc_read(
+        year: *mut u16,
+        month: *mut u8,
+        day: *mut u8,
+        hour: *mut u8,
+        min: *mut u8,
+        sec: *mut u8,
+    ) -> bool;
     fn halt_forever() -> !;
 }
 
@@ -83,6 +91,38 @@ pub fn read_byte() -> Option<u8> {
 pub fn read_scancode() -> Option<u8> {
     // SAFETY: reads i8042 status and data port when a keyboard byte is ready.
     u8::try_from(unsafe { kbd_read() }).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub min: u8,
+    pub sec: u8,
+}
+
+static RTC_LOCK: crate::sync::IrqCell<()> = crate::sync::IrqCell::new(());
+
+pub fn rtc_time() -> Option<RtcTime> {
+    RTC_LOCK.with(|()| {
+        let (mut year, mut month, mut day, mut hour, mut min, mut sec) = (0, 0, 0, 0, 0, 0);
+        // SAFETY: RTC_LOCK masks IRQs and serializes CMOS 0x70/0x71 port access across CPUs.
+        unsafe {
+            rtc_read(
+                &mut year, &mut month, &mut day, &mut hour, &mut min, &mut sec,
+            )
+        }
+        .then_some(RtcTime {
+            year,
+            month,
+            day,
+            hour,
+            min,
+            sec,
+        })
+    })
 }
 
 extern "C" {

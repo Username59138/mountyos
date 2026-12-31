@@ -11,6 +11,7 @@ mod nsfs;
 mod procfs;
 pub use procfs::Group;
 mod ram;
+mod sysfs;
 
 use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 use core::cell::RefCell;
@@ -326,9 +327,14 @@ impl Namespace {
         let view = self.locate(key(path)?)?;
         let found = view.lookup()?;
         let node = found.node.ok_or(Error::NotFound)?;
+        let size = if view.grant.backend == Backend::Sys && node.kind() == Kind::File {
+            sysfs::size(view.tail)?
+        } else {
+            node.len()
+        };
         Ok(Stat {
             kind: node.kind(),
-            size: node.len(),
+            size,
             mode: found.mode,
         })
     }
@@ -365,6 +371,10 @@ impl Namespace {
 
     pub fn console(&self, path: &str) -> Result<()> {
         self.install(path, Mount::root_file(Backend::Cons))
+    }
+
+    pub fn sysfs(&self, path: &str) -> Result<()> {
+        self.install(path, Mount::root_sys())
     }
 
     fn list(&self, path: &str) -> Result<Vec<String>> {
@@ -410,10 +420,16 @@ impl Namespace {
                 id: Rc::new(()),
                 pos: 0,
                 wait: Some(wait),
+                snapshot: None,
             });
         }
         let found = view.lookup()?;
         let node = found.node.ok_or(Error::NotFound)?;
+        let snapshot = if view.grant.backend == Backend::Sys && node.kind() == Kind::File {
+            Some(sysfs::render(view.tail)?)
+        } else {
+            None
+        };
         Ok(Handle {
             ns: self.clone(),
             path: path.into(),
@@ -421,6 +437,7 @@ impl Namespace {
             id: node.id,
             pos: 0,
             wait: None,
+            snapshot,
         })
     }
 }
@@ -434,6 +451,7 @@ pub struct Handle {
     id: Rc<()>,
     pos: usize,
     wait: Option<procfs::Waiter>,
+    snapshot: Option<Vec<u8>>,
 }
 
 impl Handle {
@@ -554,7 +572,12 @@ impl Handle {
             return Ok(0);
         }
         let node = found.node.ok_or(Error::Access)?;
-        let n = if node.kind() == Kind::Dir {
+        let n = if let Some(bytes) = &self.snapshot {
+            let start = self.pos.min(bytes.len());
+            let n = buf.len().min(bytes.len() - start);
+            buf[..n].copy_from_slice(&bytes[start..start + n]);
+            n
+        } else if node.kind() == Kind::Dir {
             let entries = Self::readdir_view(&view)?;
             let total: usize = entries.iter().map(|s| s.len() + 1).sum();
             let mut bytes = Vec::new();

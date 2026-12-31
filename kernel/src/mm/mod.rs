@@ -68,6 +68,13 @@ pub fn free_frames() -> usize {
     with_space(|vm| vm.frames.count)
 }
 
+/// Returns `(total_frames, free_frames, heap_used_bytes)` without nesting locks.
+pub fn mem_stats() -> (usize, usize, usize) {
+    let heap_used = used_bytes();
+    let (total, free) = with_space(|vm| (vm.frames.total, vm.frames.count));
+    (total, free, heap_used)
+}
+
 pub fn kernel_root() -> usize {
     with_space(|vm| vm.root())
 }

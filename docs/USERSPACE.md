@@ -12,7 +12,7 @@ Currently implemented userspace components:
 - [libuser](../userspace/libs/libuser/) (`MIT`): pure SHA-256 password hashing, `/cfg/passwd`, declarative `/users/<name>/mount` parser, session namespace builder and `/srv/tuid` wire protocol.
 - [init](../userspace/init/main.rs): persistent PID 1 that creates `/apps`, `/cfg`, `/srv`, `/users`, `/orig`, `/tmp`, `/io`, binds `/cons` to `/io/stdin` & `/io/stdout`, starts `logd` (`/srv/log`) and `tuidd` (`/srv/tuid`), supervises `/apps/login` and adopts orphaned processes.
 - Daemons: [logd](../userspace/daemons/logd.rs) (`/srv/log` write-only mailbox mirrored to `/cfg/log`) and [tuidd](../userspace/daemons/tuidd.rs) (`/srv/tuid` privilege-switching service for `tuid` and `su`).
-- Shell & utilities: [shell](../userspace/shell/) (`/apps/sh`), [login](../userspace/utils/login.rs), [users](../userspace/utils/users.rs), [orig](../userspace/utils/orig.rs), [tuid](../userspace/utils/tuid.rs), [su](../userspace/utils/su.rs), [mpm](../userspace/utils/mpm.rs), [echo](../userspace/utils/echo.rs), [cat](../userspace/utils/cat.rs), [wc](../userspace/utils/wc.rs), [head](../userspace/utils/head.rs) and [grep](../userspace/utils/grep.rs).
+- Shell & utilities: [shell](../userspace/shell/) (`/apps/sh`), [login](../userspace/utils/login.rs), [users](../userspace/utils/users.rs), [orig](../userspace/utils/orig.rs), [tuid](../userspace/utils/tuid.rs), [su](../userspace/utils/su.rs), [mpm](../userspace/utils/mpm.rs), [sysinfo](../userspace/utils/sysinfo.rs), [echo](../userspace/utils/echo.rs), [cat](../userspace/utils/cat.rs), [wc](../userspace/utils/wc.rs), [head](../userspace/utils/head.rs) and [grep](../userspace/utils/grep.rs).
 
 User accounts, `login`, `userd`, `mpm`/`mpmd` and the remaining distribution components below are planned.
 
@@ -42,7 +42,7 @@ These paths describe what a process sees. The same path can expose different con
 
 | Path | Purpose |
 | --- | --- |
-| `/sys` | Proposed kernel and hardware information |
+| `/sys` | Read-only kernel and hardware snapshots (`version`, `cpu`, `mem`, `uptime`, `time`) |
 | `/ns` | Live filesystem roots for the caller and its accessible child namespaces |
 | `/proc` | Process groups mounted with the access granted to this session |
 | `/srv` | Service endpoints granted to the session or application |

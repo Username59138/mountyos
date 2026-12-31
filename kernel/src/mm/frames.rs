@@ -7,6 +7,7 @@ use core::ops::Range;
 pub(super) struct Frames {
     free: &'static mut [u64],
     hint: usize,
+    pub total: usize,
     pub count: usize,
     pub offset: usize,
 }
@@ -64,6 +65,7 @@ impl Frames {
         );
         Self {
             free,
+            total: count,
             count,
             offset,
             hint: 0,
