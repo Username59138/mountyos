@@ -324,16 +324,18 @@ pub fn dispatch(task: &mut Task, tasks: &mut Tasks) -> Result<isize> {
         n if n == Call::Stat as u64 => {
             let name = path(mem, a, b)?;
             let info = ns.stat(&name).map_err(errno)?;
-            let handle = ns.open(&name).map_err(errno)?;
-            if let Some((id, _, _)) = handle.service().map_err(errno)? {
-                if !mem.writable(c as usize, size_of::<Stat>()) {
-                    return Err(EFAULT);
+            if ns.is_service(&name).map_err(errno)? {
+                let handle = ns.open(&name).map_err(errno)?;
+                if let Some((id, _, _)) = handle.service().map_err(errno)? {
+                    if !mem.writable(c as usize, size_of::<Stat>()) {
+                        return Err(EFAULT);
+                    }
+                    let client = tasks.hub.connect(id, handle)?;
+                    files.pending = Some(Pending::Service(
+                        client.request(PendingOp::Stat { addr: c as usize }, &[])?,
+                    ));
+                    return Ok(0);
                 }
-                let client = tasks.hub.connect(id, handle)?;
-                files.pending = Some(Pending::Service(
-                    client.request(PendingOp::Stat { addr: c as usize }, &[])?,
-                ));
-                return Ok(0);
             }
             let mut bytes = [0u8; size_of::<Stat>()];
             bytes[..8].copy_from_slice(&(info.size as u64).to_le_bytes());

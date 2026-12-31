@@ -51,7 +51,6 @@ pub(super) enum Token {
     RBrace,
     Comma,
     Semi,
-    PipeGt,
     Newline,
 }
 
@@ -67,7 +66,7 @@ fn is_path_char(c: char) -> bool {
     !c.is_whitespace()
         && !matches!(
             c,
-            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '#' | '=' | '|'
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '#' | '='
         )
 }
 
@@ -299,16 +298,6 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token>, String> {
                 chars.next();
                 tokens.push(Token::Semi);
                 prev_value = false;
-            }
-            '|' => {
-                chars.next();
-                if chars.peek() == Some(&'>') {
-                    chars.next();
-                    tokens.push(Token::PipeGt);
-                    prev_value = false;
-                } else {
-                    return Err(String::from("unexpected '|', use '|>' for pipe"));
-                }
             }
             '=' => {
                 chars.next();

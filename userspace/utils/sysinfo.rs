@@ -63,9 +63,12 @@ impl LineBuf {
 
 impl core::fmt::Write for LineBuf {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let n = bytes.len().min(self.buf.len() - self.len);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        let avail = self.buf.len() - self.len;
+        let mut n = s.len().min(avail);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
     }
@@ -76,15 +79,23 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     // SAFETY: kernel passes a valid NUL-separated argument block on the stack.
     let mut args = unsafe { Args::from_raw(argc, ptr, len) };
     let mut plain = false;
+    let mut bad_arg = false;
     while let Some(arg) = args.next() {
         if arg == "--plain" || arg == "-p" {
             plain = true;
+        } else {
+            bad_arg = true;
+            break;
         }
     }
 
     let Ok(mut out) = io::open_stdout() else {
         sys::exit(1);
     };
+    if bad_arg {
+        let _ = writeln!(out, "usage: sysinfo [--plain|-p]");
+        sys::exit(1);
+    }
 
     let mut ver_buf = [0u8; 256];
     let mut time_buf = [0u8; 256];

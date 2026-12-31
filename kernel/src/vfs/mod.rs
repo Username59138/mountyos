@@ -339,6 +339,11 @@ impl Namespace {
         })
     }
 
+    pub fn is_service(&self, path: &str) -> Result<bool> {
+        let view = self.locate(key(path)?)?;
+        Ok(matches!(view.grant.backend, Backend::Service(_)))
+    }
+
     fn install(&self, path: &str, mount: Rc<Mount>) -> Result<()> {
         let path = key(path)?;
         let parent_node = self.walk(parent(path)?)?.node.ok_or(Error::NotFound)?;
@@ -426,7 +431,7 @@ impl Namespace {
         let found = view.lookup()?;
         let node = found.node.ok_or(Error::NotFound)?;
         let snapshot = if view.grant.backend == Backend::Sys && node.kind() == Kind::File {
-            Some(sysfs::render(view.tail)?)
+            Some(Rc::new(sysfs::render(view.tail)?))
         } else {
             None
         };
@@ -451,7 +456,7 @@ pub struct Handle {
     id: Rc<()>,
     pos: usize,
     wait: Option<procfs::Waiter>,
-    snapshot: Option<Vec<u8>>,
+    snapshot: Option<Rc<Vec<u8>>>,
 }
 
 impl Handle {

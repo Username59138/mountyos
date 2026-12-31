@@ -53,16 +53,29 @@ static uint8_t cmos_read(uint8_t reg) {
     return inb(CMOS_DATA);
 }
 
-static bool rtc_uip(void) {
-    return (cmos_read(0x0a) & 0x80) != 0;
-}
-
 static bool valid_bcd(uint8_t v) {
     return (v & 0x0f) <= 9 && (v >> 4) <= 9;
 }
 
 static uint8_t bcd_to_bin(uint8_t v) {
     return (uint8_t)((v & 0x0f) + ((v >> 4) * 10));
+}
+
+static bool rtc_wait_ready(void) {
+    for (unsigned i = 0; i < 512; ++i) {
+        uint8_t reg_a = cmos_read(0x0a);
+        if (reg_a == 0xff) return false;
+        if ((reg_a & 0x80) == 0) return true;
+    }
+    return false;
+}
+
+static uint8_t days_in_month(uint16_t year, uint8_t month) {
+    static const uint8_t days[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (month < 1 || month > 12) return 0;
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)))
+        return 29;
+    return days[month - 1];
 }
 
 bool rtc_read(
@@ -72,16 +85,14 @@ bool rtc_read(
     if (!year || !month || !day || !hour || !min || !sec) return false;
     uint8_t s = 0, m = 0, h = 0, d = 0, mo = 0, y = 0, c = 0, reg_b = 0;
     bool synced = false;
-    for (unsigned attempt = 0; attempt < 8; ++attempt) {
-        for (unsigned i = 0; i < 100000 && rtc_uip(); ++i) {}
-        if (rtc_uip()) return false;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (!rtc_wait_ready()) return false;
         uint8_t s1 = cmos_read(0x00), m1 = cmos_read(0x02), h1 = cmos_read(0x04);
         uint8_t d1 = cmos_read(0x07), mo1 = cmos_read(0x08), y1 = cmos_read(0x09);
         uint8_t c1 = cmos_read(0x32), b1 = cmos_read(0x0b);
         if (b1 == 0xff && s1 == 0xff && m1 == 0xff) return false;
 
-        for (unsigned i = 0; i < 100000 && rtc_uip(); ++i) {}
-        if (rtc_uip()) return false;
+        if (!rtc_wait_ready()) return false;
         uint8_t s2 = cmos_read(0x00), m2 = cmos_read(0x02), h2 = cmos_read(0x04);
         uint8_t d2 = cmos_read(0x07), mo2 = cmos_read(0x08), y2 = cmos_read(0x09);
         uint8_t c2 = cmos_read(0x32), b2 = cmos_read(0x0b);
@@ -97,7 +108,7 @@ bool rtc_read(
     bool binary = (reg_b & 0x04) != 0;
     bool mode24 = (reg_b & 0x02) != 0;
     bool pm = !mode24 && (h & 0x80) != 0;
-    uint8_t raw_h = h & 0x7f;
+    uint8_t raw_h = mode24 ? h : (uint8_t)(h & 0x7f);
 
     if (!binary) {
         if (!valid_bcd(s) || !valid_bcd(m) || !valid_bcd(raw_h)
@@ -110,6 +121,8 @@ bool rtc_read(
         mo = bcd_to_bin(mo);
         y = bcd_to_bin(y);
         c = (c != 0 && valid_bcd(c)) ? bcd_to_bin(c) : 0;
+    } else if (y > 99) {
+        return false;
     }
 
     if (!mode24) {
@@ -124,7 +137,8 @@ bool rtc_read(
         ? (uint16_t)((uint16_t)c * 100u + y)
         : (uint16_t)(y >= 70 ? 1900u + y : 2000u + y);
 
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || m > 59 || s > 59)
+    uint8_t max_day = days_in_month(full_year, mo);
+    if (max_day == 0 || d < 1 || d > max_day || h > 23 || m > 59 || s > 59)
         return false;
 
     *year = full_year;

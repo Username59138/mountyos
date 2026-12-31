@@ -14,7 +14,7 @@ Run `make run` to boot into `login:` (default account: `orig`, empty password). 
 - `users` (`list`, `add <name> [pw]`, `del <name>`, `change-password <name> [pw]`)
 - `orig` (`status`, `change-password [pw]`, `clear-password`)
 - `tuid` (`[-u <user>] <cmd> [args...]`) and `su` (`[user]`)
-- `echo`, `cat`, `sysinfo`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")`, `stdin="file"`, or pipe with `|>`)
+- `echo`, `cat`, `sysinfo`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")` or `stdin="file"`)
 
 ---
 
@@ -30,15 +30,14 @@ echo(greet(who))
 2 + 2
 ls("/")
 
-# Running external programs, pipes, and capturing results
+# Running external programs and capturing results
 /apps/echo("direct call")
 text = /apps/echo("captured")
 rc = /apps/echo("--exit", "7", output="exit-code")
-cat("/tmp/lines") |> grep("-i", "gamma") |> wc()
 
 # Non-interactive script execution
 /apps/sh("-c", "echo(\"one-liner\")")
-/apps/sh("~/script.msh", "arg0")
+/apps/sh("/orig/script.msh", "arg0")
 ```
 
 ---
@@ -66,7 +65,6 @@ Supported string escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\'`.
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=` (ordering works on ints and strings).
 - Logical: `and`, `or`, `not` (short-circuiting).
 - Indexing: `seq[i]` on lists and strings; negative indices count from the end (`seq[-1]`).
-- Pipe: `expr |> call(args...)` passes the left value into the right call. For external commands it sets `input=` (appending a trailing `\n` to non-empty text if missing so line-oriented filters like `wc`/`grep`/`head` see complete lines); for builtins and user `def` functions it passes the value as the first positional argument.
 
 ### Variables and Functions
 ```js

@@ -660,6 +660,10 @@ fn sysfs_is_readonly_delegatable_and_revocable() {
     let st = root.stat("/sys").unwrap();
     assert_eq!(st.kind, Dir);
     assert_eq!(st.mode, Read);
+    assert_eq!(root.is_service("/sys/time"), Ok(false));
+    root.serve("/srv_check", 99).unwrap();
+    assert_eq!(root.is_service("/srv_check"), Ok(true));
+    root.unmount("/srv_check").unwrap();
 
     let time_st = root.stat("/sys/time").unwrap();
     assert_eq!(time_st.kind, File);
@@ -706,4 +710,19 @@ fn sysfs_is_readonly_delegatable_and_revocable() {
     assert_eq!(child.stat("/sys/cpu"), Err(NotFound));
     assert_eq!(child_cpu.read(&mut chunk), Err(Access));
     assert_eq!(fd.read(&mut chunk), Err(Access));
+
+    // Accessing /sys through /ns/<id> portal and revoking via close_ns.
+    let owner = Namespace::bootstrap();
+    owner.sysfs("/sys").unwrap();
+    let id = owner.ns_create().unwrap();
+    let target = owner.target(id).unwrap();
+    owner.mount(&target, "/sys", "/sys", Read).unwrap();
+    let mut portal_fd = owner.open("/ns/1/sys/version").unwrap();
+    assert_eq!(portal_fd.read(&mut chunk), Ok(4));
+    assert_eq!(&chunk, b"Moun");
+    owner.close_ns(id).unwrap();
+    assert_eq!(owner.stat("/ns/1/sys/version"), Err(NotFound));
+    assert_eq!(portal_fd.read(&mut chunk), Err(Access));
+    // Child namespace bound to `target` still keeps its own /sys mount.
+    assert!(target.stat("/sys/version").is_ok());
 }

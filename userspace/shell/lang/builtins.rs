@@ -35,10 +35,6 @@ pub(super) const BUILTIN_NAMES: &[&str] = &[
     "write",
 ];
 
-pub(super) fn is_builtin(name: &str) -> bool {
-    BUILTIN_NAMES.binary_search(&name).is_ok()
-}
-
 impl<H: Host> Shell<H> {
     pub(super) fn try_builtin(
         &mut self,
@@ -53,11 +49,7 @@ impl<H: Host> Shell<H> {
                 for arg in args {
                     text.push_str(&arg.display_string());
                 }
-                let mut output = if in_stmt {
-                    OutputMode::Stream
-                } else {
-                    OutputMode::Text
-                };
+                let mut output = OutputMode::Stream;
                 for (k, v) in kwargs {
                     if k == "output" {
                         match v {
@@ -377,7 +369,7 @@ impl<H: Host> Shell<H> {
                 );
                 let _ = writeln!(
                     msg,
-                    "  calls:  echo(\"hi\"), /apps/echo(\"hi\", output=\"exit-code\"), a() |> b()"
+                    "  calls:  echo(\"hi\"), /apps/echo(\"hi\", output=\"exit-code\")"
                 );
                 let _ = writeln!(
                     msg,

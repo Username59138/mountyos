@@ -9,7 +9,7 @@ mod complete;
 mod lex;
 mod parse;
 
-pub use complete::{complete_line, Completion};
+pub use complete::{complete_line, sanitize_display, Completion};
 
 use alloc::{
     collections::BTreeMap,
@@ -23,6 +23,7 @@ use lex::lex;
 use parse::Parser;
 
 const MAX_CALL_DEPTH: usize = 32;
+const MAX_SOURCE_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
@@ -203,6 +204,7 @@ pub struct Shell<H: Host> {
     pub(super) cwd: String,
     pub(super) home: String,
     depth: usize,
+    source_depth: usize,
 }
 
 impl<H: Host> Shell<H> {
@@ -220,6 +222,7 @@ impl<H: Host> Shell<H> {
             cwd: String::from("/"),
             home: String::from("/"),
             depth: 0,
+            source_depth: 0,
         }
     }
 
@@ -266,13 +269,16 @@ impl<H: Host> Shell<H> {
         }
     }
 
+    #[inline(never)]
     pub fn eval_script(&mut self, input: &str) -> Result<Value, String> {
-        if self.depth >= MAX_CALL_DEPTH {
-            return Err(String::from("maximum call depth exceeded"));
+        if self.source_depth >= MAX_SOURCE_DEPTH || self.depth >= MAX_CALL_DEPTH {
+            return Err(String::from("maximum source depth exceeded"));
         }
+        self.source_depth += 1;
         self.depth += 1;
         let res = self.eval_line(input, false);
         self.depth -= 1;
+        self.source_depth -= 1;
         res
     }
 
@@ -541,77 +547,7 @@ impl<H: Host> Shell<H> {
                 args,
                 kwargs,
             } => self.eval_call(target, args, kwargs, in_stmt),
-            Expr::Pipe {
-                input,
-                target,
-                args,
-                kwargs,
-            } => self.eval_pipe(input, target, args, kwargs, in_stmt),
         }
-    }
-
-    fn eval_pipe(
-        &mut self,
-        input: &Expr,
-        target: &CallTarget,
-        raw_args: &[Expr],
-        raw_kwargs: &[(String, Expr)],
-        in_stmt: bool,
-    ) -> Result<Value, String> {
-        let piped = self.eval_expr(input, false)?;
-        let mut args = Vec::with_capacity(raw_args.len() + 1);
-        for a in raw_args {
-            args.push(self.eval_expr(a, false)?);
-        }
-        let mut kwargs = Vec::with_capacity(raw_kwargs.len() + 1);
-        for (k, v) in raw_kwargs {
-            kwargs.push((k.clone(), self.eval_expr(v, false)?));
-        }
-
-        match target {
-            CallTarget::Name(name) if self.funcs.contains_key(name) => {
-                let func = self.funcs.get(name).cloned().unwrap();
-                args.insert(0, piped);
-                self.call_user_func(name, &func, args, &kwargs)
-            }
-            CallTarget::Name(name) if builtins::is_builtin(name) => {
-                args.insert(0, piped);
-                self.try_builtin(name, &args, &kwargs, in_stmt)?
-                    .ok_or_else(|| format!("unknown command or function '{name}'"))
-            }
-            CallTarget::Path(path) => {
-                let resolved = self.resolve_path(path)?;
-                self.run_piped_external(&resolved, piped, &args, kwargs, in_stmt)
-            }
-            CallTarget::Name(name) => {
-                if let Some(bin_path) = self.find_in_path(name) {
-                    self.run_piped_external(&bin_path, piped, &args, kwargs, in_stmt)
-                } else {
-                    Err(format!("unknown command or function '{name}'"))
-                }
-            }
-        }
-    }
-
-    fn run_piped_external(
-        &mut self,
-        path: &str,
-        piped: Value,
-        args: &[Value],
-        mut kwargs: Vec<(String, Value)>,
-        in_stmt: bool,
-    ) -> Result<Value, String> {
-        if kwargs.iter().any(|(k, _)| k == "input" || k == "stdin") {
-            return Err(String::from(
-                "piped call cannot also specify 'input' or 'stdin'",
-            ));
-        }
-        let mut text = piped.display_string();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        kwargs.push((String::from("input"), Value::Str(text)));
-        self.run_external(path, args, &kwargs, in_stmt)
     }
 
     fn eval_call(

@@ -58,6 +58,10 @@ impl Host for OsHost {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, String> {
+        let st = sys::stat(path).map_err(|e| fmt_err("stat", e))?;
+        if st.kind == abi::DIR {
+            return Err(fmt_err("read", abi::EISDIR));
+        }
         let fd = Fd::open(path, false).map_err(|e| fmt_err("open", e))?;
         let raw = read_fd_all(&fd).map_err(|e| fmt_err("read", e))?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
@@ -374,8 +378,11 @@ fn apply_completion(
     replace_len: usize,
     replacement: &str,
 ) {
-    let start = cursor.saturating_sub(replace_len);
     let rep = replacement.as_bytes();
+    if !rep.iter().all(|b| (b' '..=b'~').contains(b)) {
+        return;
+    }
+    let start = cursor.saturating_sub(replace_len);
     let new_len = buf.len() - (*cursor - start) + rep.len();
     if new_len > MAX_LINE_LEN {
         return;
@@ -447,7 +454,8 @@ fn read_line(
                                     if i > 0 {
                                         let _ = stdout.write_all(b"  ");
                                     }
-                                    let _ = stdout.write_all(m.as_bytes());
+                                    let safe = lang::sanitize_display(m);
+                                    let _ = stdout.write_all(safe.as_bytes());
                                 }
                                 let _ = stdout.write_all(b"\n");
                                 let _ = stdout.write_all(prompt.as_bytes());
@@ -588,7 +596,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     let mut usage_err: Option<&'static str> = None;
 
     while let Some(arg) = args.next() {
-        if let Some(_) = &script_path {
+        if script_path.is_some() || eval_code.is_some() {
             script_args.push(String::from(arg));
             continue;
         }
@@ -623,8 +631,9 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
                     continue;
                 }
                 other if other.starts_with('-') => {
-                    usage_err =
-                        Some("usage: sh [--cwd dir] [--user name] [-c code | script [args...]]");
+                    usage_err = Some(
+                        "usage: sh [--cwd dir] [--user name] [-c code [args...] | script [args...]]",
+                    );
                     break;
                 }
                 _ => (),
@@ -640,10 +649,6 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
         let _ = writeln!(stdout, "{err}");
         sys::exit(1);
     }
-    if eval_code.is_some() && script_path.is_some() {
-        let _ = writeln!(stdout, "sh: cannot specify both -c and a script file");
-        sys::exit(1);
-    }
 
     let mut shell = Shell::new(OsHost::new(stdout));
     if let Some(dir) = &start_cwd {
@@ -653,6 +658,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     }
 
     if let Some(code) = eval_code {
+        shell.set_args(script_args);
         match shell.eval_line(&code, false) {
             Ok(_) => sys::exit(0),
             Err(err) => {

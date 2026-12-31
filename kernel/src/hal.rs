@@ -103,13 +103,23 @@ pub struct RtcTime {
     pub sec: u8,
 }
 
-static RTC_LOCK: crate::sync::IrqCell<()> = crate::sync::IrqCell::new(());
+/// Cache CMOS RTC snapshots for 25 ticks (~250 ms) so Ring 3 readers cannot
+/// stall `RUN_LOCK` by hammering legacy ISA ports 0x70/0x71 in a tight loop.
+const RTC_CACHE_TICKS: u64 = 25;
+static RTC_CACHE: crate::sync::IrqCell<Option<(u64, Option<RtcTime>)>> =
+    crate::sync::IrqCell::new(None);
 
 pub fn rtc_time() -> Option<RtcTime> {
-    RTC_LOCK.with(|()| {
+    let now = crate::sched::ticks();
+    RTC_CACHE.with(|cache| {
+        if let Some((stamp, cached)) = *cache {
+            if now.wrapping_sub(stamp) < RTC_CACHE_TICKS {
+                return cached;
+            }
+        }
         let (mut year, mut month, mut day, mut hour, mut min, mut sec) = (0, 0, 0, 0, 0, 0);
-        // SAFETY: RTC_LOCK masks IRQs and serializes CMOS 0x70/0x71 port access across CPUs.
-        unsafe {
+        // SAFETY: RTC_CACHE masks IRQs and serializes CMOS 0x70/0x71 port access across CPUs.
+        let fresh = unsafe {
             rtc_read(
                 &mut year, &mut month, &mut day, &mut hour, &mut min, &mut sec,
             )
@@ -121,7 +131,9 @@ pub fn rtc_time() -> Option<RtcTime> {
             hour,
             min,
             sec,
-        })
+        });
+        *cache = Some((now, fresh));
+        fresh
     })
 }
 

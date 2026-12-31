@@ -59,6 +59,9 @@ impl Host for MockHost {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, String> {
+        if self.dirs.contains(path) {
+            return Err(format!("is a directory: {path}"));
+        }
         self.files
             .get(path)
             .cloned()
@@ -368,59 +371,14 @@ fn tilde_expansion_and_source_builtin() {
         .unwrap();
     assert_eq!(sh.eval_line("inc(magic)", false).unwrap(), Value::Int(42));
 
-    // Self-sourcing must hit MAX_CALL_DEPTH cleanly instead of overflowing the stack.
+    // Self-sourcing must hit MAX_SOURCE_DEPTH cleanly instead of overflowing the stack.
     assert!(sh.eval_line("source(\"~/self.msh\")", false).is_err());
+    // Sourcing a directory must fail cleanly.
+    assert!(sh.eval_line("source(\"/tmp\")", false).is_err());
 }
 
 #[test]
-fn pipe_operator_chains_externals_builtins_and_user_funcs() {
-    let mut host = MockHost::new();
-    host.files
-        .insert(String::from("/tmp/data.txt"), String::from("alpha\nbeta\n"));
-    let mut sh = Shell::new(host);
-
-    // Pipe into user function and builtin.
-    let res = sh
-        .eval_line(
-            r#"
-            def wrap(s, tag) { return f"[{tag}:{s}]" }
-            "hello" |> wrap("ok") |> len()
-            "#,
-            false,
-        )
-        .unwrap();
-    assert_eq!(res, Value::Int(10));
-
-    // Pipe file content into external command in expression position (captures text & sets `input=`).
-    let piped = sh
-        .eval_line(r#"res = cat("/tmp/data.txt") |> tool("-n"); res"#, false)
-        .unwrap();
-    assert_eq!(piped, Value::Str(String::from("-n")));
-    assert_eq!(sh.host.execs.len(), 1);
-    assert_eq!(sh.host.execs[0].0, "/apps/tool");
-    assert_eq!(sh.host.execs[0].2.output, OutputMode::Text);
-    assert_eq!(sh.host.execs[0].2.input.as_deref(), Some("alpha\nbeta\n"));
-
-    // Pipe expression without trailing newline appends '\n' for external filters.
-    sh.eval_line(r#"echo("hi") |> tool("pat")"#, false).unwrap();
-    assert_eq!(sh.host.execs[1].2.input.as_deref(), Some("hi\n"));
-    assert_eq!(sh.host.execs[1].2.output, OutputMode::Stream);
-
-    // Conflicts, invalid RHS, and deep pipe chains must error cleanly.
-    assert!(sh.eval_line(r#""x" |> tool(input="y")"#, false).is_err());
-    assert!(sh
-        .eval_line(r#""x" |> tool(stdin="/tmp/data.txt")"#, false)
-        .is_err());
-    assert!(sh.eval_line(r#""x" |> 123"#, false).is_err());
-    let mut deep_pipe = String::from("\"x\"");
-    for _ in 0..40 {
-        deep_pipe.push_str(" |> str()");
-    }
-    assert!(sh.eval_line(&deep_pipe, false).is_err());
-}
-
-#[test]
-fn tab_completion_commands_and_paths() {
+fn tab_completion_commands_paths_and_security() {
     let mut host = MockHost::new();
     host.dirs.insert(String::from("/users"));
     host.dirs.insert(String::from("/users/bob"));
@@ -430,6 +388,18 @@ fn tab_completion_commands_and_paths() {
         .insert(String::from("/sys/uptime"), String::new());
     host.files
         .insert(String::from("/users/bob/notes.txt"), String::new());
+    // Hostile filenames: quote injection, ANSI escape, multi-byte UTF-8, and bare-token break.
+    host.files.insert(
+        String::from("/users/bob/evil\"); orig(\"clear-password\"); #"),
+        String::new(),
+    );
+    host.files
+        .insert(String::from("/users/bob/ansi_\x1b[2K_a"), String::new());
+    host.files
+        .insert(String::from("/users/bob/café"), String::new());
+    host.files
+        .insert(String::from("/apps/bad;cmd"), String::new());
+
     let mut sh = Shell::new(host);
     sh.set_home_and_cwd("/users/bob");
     sh.eval_line("def my_helper() { return 1 }", false).unwrap();
@@ -459,6 +429,8 @@ fn tab_completion_commands_and_paths() {
             is_dir: false,
         }
     );
+    // Malicious non-identifier filename in /apps must not be offered as a command.
+    assert_eq!(complete_line("bad", &mut sh), Completion::None);
 
     // Common prefix completion for multiple builtins (`ns_create`, `ns_clone`).
     assert_eq!(
@@ -488,6 +460,50 @@ fn tab_completion_commands_and_paths() {
         }
     );
 
+    // Multiple leading slashes `//` must complete from `/`, not `cwd`.
+    assert_eq!(
+        complete_line("ls(\"//sy", &mut sh),
+        Completion::Unique {
+            replace_len: 4,
+            text: String::from("//sys"),
+            is_dir: true,
+        }
+    );
+
+    // Quoted completion must escape `"` so untrusted filenames cannot break out of strings.
+    assert_eq!(
+        complete_line("cat(\"/users/bob/ev", &mut sh),
+        Completion::Unique {
+            replace_len: 13,
+            text: String::from("/users/bob/evil\\\"); orig(\\\"clear-password\\\"); #"),
+            is_dir: false,
+        }
+    );
+
+    // Bare (unquoted) path completion must refuse filenames containing shell delimiters or quotes.
+    assert_eq!(complete_line("/users/bob/ev", &mut sh), Completion::None);
+
+    // Control characters (ANSI ESC) and non-ASCII filenames must not be spliced raw into ASCII buf.
+    assert_eq!(
+        complete_line("cat(\"/users/bob/ansi_", &mut sh),
+        Completion::None
+    );
+    assert_eq!(
+        complete_line("cat(\"/users/bob/caf", &mut sh),
+        Completion::None
+    );
+
+    // Comments must suppress completion, while f-string `{...}` completes code.
+    assert_eq!(complete_line("# \"/sy", &mut sh), Completion::None);
+    assert_eq!(
+        complete_line("f\"x={sou", &mut sh),
+        Completion::Unique {
+            replace_len: 3,
+            text: String::from("source"),
+            is_dir: false,
+        }
+    );
+
     // Bare path completion outside quotes.
     assert_eq!(
         complete_line("/apps/gr", &mut sh),
@@ -497,4 +513,7 @@ fn tab_completion_commands_and_paths() {
             is_dir: false,
         }
     );
+
+    // Display sanitization strips ANSI escape sequences.
+    assert_eq!(lang::sanitize_display("a\x1b[2Kb"), "a?[2Kb");
 }

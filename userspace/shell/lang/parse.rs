@@ -211,37 +211,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_pipe()
-    }
-
-    fn parse_pipe(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_or()?;
-        let mut stages = 0usize;
-        while matches!(self.peek(), Some(Token::PipeGt)) {
-            stages += 1;
-            if self.depth + stages >= MAX_PARSE_DEPTH {
-                return Err(String::from("expression nesting too deep"));
-            }
-            self.next();
-            self.skip_newlines();
-            let right = self.parse_or()?;
-            match right {
-                Expr::Call {
-                    target,
-                    args,
-                    kwargs,
-                } => {
-                    left = Expr::Pipe {
-                        input: Box::new(left),
-                        target,
-                        args,
-                        kwargs,
-                    };
-                }
-                _ => return Err(String::from("right-hand side of '|>' must be a call")),
-            }
-        }
-        Ok(left)
+        self.parse_or()
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
