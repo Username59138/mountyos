@@ -14,7 +14,7 @@ Run `make run` to boot into `login:` (default account: `orig`, empty password). 
 - `users` (`list`, `add <name> [pw]`, `del <name>`, `change-password <name> [pw]`)
 - `orig` (`status`, `change-password [pw]`, `clear-password`)
 - `tuid` (`[-u <user>] <cmd> [args...]`) and `su` (`[user]`)
-- `echo`, `cat`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")` or `stdin="file"`)
+- `echo`, `cat`, `sysinfo`, and pure `/io/stdin` filters `wc`, `head`, `grep` (pass `input=cat("file")`, `stdin="file"`, or pipe with `|>`)
 
 ---
 
@@ -30,10 +30,15 @@ echo(greet(who))
 2 + 2
 ls("/")
 
-# Running external programs and capturing results
+# Running external programs, pipes, and capturing results
 /apps/echo("direct call")
 text = /apps/echo("captured")
 rc = /apps/echo("--exit", "7", output="exit-code")
+cat("/tmp/lines") |> grep("-i", "gamma") |> wc()
+
+# Non-interactive script execution
+/apps/sh("-c", "echo(\"one-liner\")")
+/apps/sh("~/script.msh", "arg0")
 ```
 
 ---
@@ -61,6 +66,7 @@ Supported string escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\'`.
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=` (ordering works on ints and strings).
 - Logical: `and`, `or`, `not` (short-circuiting).
 - Indexing: `seq[i]` on lists and strings; negative indices count from the end (`seq[-1]`).
+- Pipe: `expr |> call(args...)` passes the left value into the right call. For external commands it sets `input=` (appending a trailing `\n` to non-empty text if missing so line-oriented filters like `wc`/`grep`/`head` see complete lines); for builtins and user `def` functions it passes the value as the first positional argument.
 
 ### Variables and Functions
 ```js
@@ -160,18 +166,19 @@ pair = /apps/echo("ok", output="both")        # returns [0, "ok"]
 | `exit([code])` | Exits the shell with status `code` (default `0`). PID 1 respawns `/apps/sh`. |
 
 ### Filesystem
-All path arguments resolve relative to the current working directory (`pwd()`).
+All path arguments resolve relative to the current working directory (`pwd()`). Leading `~` or `~/...` expands to the shell's home directory (`--cwd` at startup, defaulting to `/`).
 
 | Builtin | Description |
 | --- | --- |
 | `pwd()` | Returns the current working directory as `str`. |
-| `cd([path])` | Changes directory (defaults to `"/"`). |
+| `cd([path])` | Changes directory (defaults to home). |
 | `ls([path])` | Returns a sorted `list` of entry names in `path` (defaults to `cwd`). |
 | `cat(path)` / `read(path)` | Reads a file as UTF-8 text. `cat` prints and returns `none` when used as a standalone statement; inside an expression both return `str`. |
 | `write(path, data)` | Creates or replaces `path` with `str(data)`. |
 | `stat(path)` | Returns `"{file\|dir} size=<n> mode={read\|write\|ram}"`. |
 | `mkdir(path)` | Creates a directory. |
 | `rm(path)` | Removes a file or directory. |
+| `source(path)` | Reads and executes a script file in the current shell scope. |
 
 ### Namespaces and Mounts
 Mount modes accept `"read"` / `"r"` / `0`, `"write"` / `"w"` / `1`, or `"ram"` / `"cow"` / `2`.
@@ -209,6 +216,7 @@ close(id)
 
 | Key | Action |
 | --- | --- |
+| `Tab` | Auto-complete builtins, functions, variables, `/apps/*`, and quoted/bare paths (including `~/`) |
 | `Left` / `Right` or `Ctrl+B` / `Ctrl+F` | Move cursor left / right |
 | `Home` / `End` or `Ctrl+A` / `Ctrl+E` | Jump to start / end of line |
 | `Backspace` / `Delete` | Delete character before / at cursor |

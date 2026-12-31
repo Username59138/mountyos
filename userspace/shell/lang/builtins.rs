@@ -4,6 +4,41 @@ use super::{Host, OutputMode, Shell, Value};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write as _;
 
+pub(super) const BUILTIN_NAMES: &[&str] = &[
+    "cat",
+    "cd",
+    "clear",
+    "close",
+    "echo",
+    "exit",
+    "help",
+    "int",
+    "kill",
+    "len",
+    "ls",
+    "mkdir",
+    "mount",
+    "ns_clone",
+    "ns_create",
+    "print",
+    "prio",
+    "ps",
+    "pwd",
+    "range",
+    "read",
+    "restrict",
+    "rm",
+    "source",
+    "stat",
+    "str",
+    "unmount",
+    "write",
+];
+
+pub(super) fn is_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.binary_search(&name).is_ok()
+}
+
 impl<H: Host> Shell<H> {
     pub(super) fn try_builtin(
         &mut self,
@@ -18,7 +53,11 @@ impl<H: Host> Shell<H> {
                 for arg in args {
                     text.push_str(&arg.display_string());
                 }
-                let mut output = OutputMode::Stream;
+                let mut output = if in_stmt {
+                    OutputMode::Stream
+                } else {
+                    OutputMode::Text
+                };
                 for (k, v) in kwargs {
                     if k == "output" {
                         match v {
@@ -196,6 +235,15 @@ impl<H: Host> Shell<H> {
                 self.host.remove(&path)?;
                 Value::None
             }
+            "source" => {
+                check_no_kwargs(name, kwargs)?;
+                let [Value::Str(p)] = args else {
+                    return Err(String::from("source() expects 1 path string"));
+                };
+                let path = self.resolve_path(p)?;
+                let content = self.host.read_file(&path)?;
+                self.eval_script(&content)?
+            }
             "ns_create" => {
                 check_no_kwargs(name, kwargs)?;
                 if !args.is_empty() {
@@ -329,11 +377,11 @@ impl<H: Host> Shell<H> {
                 );
                 let _ = writeln!(
                     msg,
-                    "  calls:  echo(\"hi\"), /apps/echo(\"hi\", output=\"exit-code\")"
+                    "  calls:  echo(\"hi\"), /apps/echo(\"hi\", output=\"exit-code\"), a() |> b()"
                 );
                 let _ = writeln!(
                     msg,
-                    "  fs/ns:  ls, cd, pwd, cat, read, write, stat, mkdir, rm"
+                    "  fs/ns:  ls, cd, pwd, cat, read, write, stat, mkdir, rm, source (~ = home)"
                 );
                 let _ = writeln!(
                     msg,

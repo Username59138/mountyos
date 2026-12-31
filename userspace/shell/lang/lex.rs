@@ -51,6 +51,7 @@ pub(super) enum Token {
     RBrace,
     Comma,
     Semi,
+    PipeGt,
     Newline,
 }
 
@@ -66,7 +67,7 @@ fn is_path_char(c: char) -> bool {
     !c.is_whitespace()
         && !matches!(
             c,
-            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '#' | '='
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '#' | '=' | '|'
         )
 }
 
@@ -216,6 +217,24 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Path(path));
                 prev_value = true;
             }
+            '~' if !prev_value => {
+                chars.next();
+                if chars.peek() == Some(&'/') {
+                    let mut path = String::from("~");
+                    while let Some(&pc) = chars.peek() {
+                        if is_path_char(pc) {
+                            path.push(pc);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    tokens.push(Token::Path(path));
+                    prev_value = true;
+                } else {
+                    return Err(String::from("unexpected character '~'"));
+                }
+            }
             '/' => {
                 chars.next();
                 tokens.push(Token::Slash);
@@ -280,6 +299,16 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token>, String> {
                 chars.next();
                 tokens.push(Token::Semi);
                 prev_value = false;
+            }
+            '|' => {
+                chars.next();
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                    tokens.push(Token::PipeGt);
+                    prev_value = false;
+                } else {
+                    return Err(String::from("unexpected '|', use '|>' for pipe"));
+                }
             }
             '=' => {
                 chars.next();

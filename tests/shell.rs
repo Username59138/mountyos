@@ -4,7 +4,10 @@ extern crate alloc;
 #[path = "../userspace/shell/lang/mod.rs"]
 mod lang;
 
-use lang::{needs_more_input, ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo, Value};
+use lang::{
+    complete_line, needs_more_input, Completion, ExecOptions, ExecResult, Host, OutputMode, Shell,
+    StatInfo, Value,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -323,4 +326,175 @@ fn rejects_deep_nesting_huge_range_and_extra_builtin_args() {
         .eval_line("echo(\"a\", output=\"text\", output=\"stream\")", false)
         .is_err());
     assert!(sh.eval_line("close(4294967296)", false).is_err());
+}
+
+#[test]
+fn tilde_expansion_and_source_builtin() {
+    let mut host = MockHost::new();
+    host.dirs.insert(String::from("/users"));
+    host.dirs.insert(String::from("/users/bob"));
+    host.dirs.insert(String::from("/users/bob/scripts"));
+    host.files.insert(
+        String::from("/users/bob/scripts/lib.msh"),
+        String::from("def inc(n) { return n + 1 }\nmagic = 41\n"),
+    );
+    host.files.insert(
+        String::from("/users/bob/self.msh"),
+        String::from("source(\"~/self.msh\")\n"),
+    );
+
+    let mut sh = Shell::new(host);
+    sh.set_home_and_cwd("/users/bob");
+    assert_eq!(sh.resolve_path("~").unwrap(), "/users/bob");
+    assert_eq!(
+        sh.resolve_path("~/scripts/lib.msh").unwrap(),
+        "/users/bob/scripts/lib.msh"
+    );
+    assert_eq!(sh.resolve_path("~/a/../b").unwrap(), "/users/bob/b");
+    assert_eq!(sh.resolve_path("~other").unwrap(), "/users/bob/~other");
+
+    sh.eval_line("cd(\"/tmp\")", false).unwrap();
+    assert_eq!(sh.cwd(), "/tmp");
+    sh.eval_line("cd(\"~/scripts\")", false).unwrap();
+    assert_eq!(sh.cwd(), "/users/bob/scripts");
+
+    sh.set_args(vec![String::from("arg1"), String::from("arg2")]);
+    assert_eq!(
+        sh.eval_script("args[0] + \":\" + args[1]").unwrap(),
+        Value::Str(String::from("arg1:arg2"))
+    );
+
+    sh.eval_line("source(\"~/scripts/lib.msh\")", false)
+        .unwrap();
+    assert_eq!(sh.eval_line("inc(magic)", false).unwrap(), Value::Int(42));
+
+    // Self-sourcing must hit MAX_CALL_DEPTH cleanly instead of overflowing the stack.
+    assert!(sh.eval_line("source(\"~/self.msh\")", false).is_err());
+}
+
+#[test]
+fn pipe_operator_chains_externals_builtins_and_user_funcs() {
+    let mut host = MockHost::new();
+    host.files
+        .insert(String::from("/tmp/data.txt"), String::from("alpha\nbeta\n"));
+    let mut sh = Shell::new(host);
+
+    // Pipe into user function and builtin.
+    let res = sh
+        .eval_line(
+            r#"
+            def wrap(s, tag) { return f"[{tag}:{s}]" }
+            "hello" |> wrap("ok") |> len()
+            "#,
+            false,
+        )
+        .unwrap();
+    assert_eq!(res, Value::Int(10));
+
+    // Pipe file content into external command in expression position (captures text & sets `input=`).
+    let piped = sh
+        .eval_line(r#"res = cat("/tmp/data.txt") |> tool("-n"); res"#, false)
+        .unwrap();
+    assert_eq!(piped, Value::Str(String::from("-n")));
+    assert_eq!(sh.host.execs.len(), 1);
+    assert_eq!(sh.host.execs[0].0, "/apps/tool");
+    assert_eq!(sh.host.execs[0].2.output, OutputMode::Text);
+    assert_eq!(sh.host.execs[0].2.input.as_deref(), Some("alpha\nbeta\n"));
+
+    // Pipe expression without trailing newline appends '\n' for external filters.
+    sh.eval_line(r#"echo("hi") |> tool("pat")"#, false).unwrap();
+    assert_eq!(sh.host.execs[1].2.input.as_deref(), Some("hi\n"));
+    assert_eq!(sh.host.execs[1].2.output, OutputMode::Stream);
+
+    // Conflicts, invalid RHS, and deep pipe chains must error cleanly.
+    assert!(sh.eval_line(r#""x" |> tool(input="y")"#, false).is_err());
+    assert!(sh
+        .eval_line(r#""x" |> tool(stdin="/tmp/data.txt")"#, false)
+        .is_err());
+    assert!(sh.eval_line(r#""x" |> 123"#, false).is_err());
+    let mut deep_pipe = String::from("\"x\"");
+    for _ in 0..40 {
+        deep_pipe.push_str(" |> str()");
+    }
+    assert!(sh.eval_line(&deep_pipe, false).is_err());
+}
+
+#[test]
+fn tab_completion_commands_and_paths() {
+    let mut host = MockHost::new();
+    host.dirs.insert(String::from("/users"));
+    host.dirs.insert(String::from("/users/bob"));
+    host.dirs.insert(String::from("/sys"));
+    host.files.insert(String::from("/sys/time"), String::new());
+    host.files
+        .insert(String::from("/sys/uptime"), String::new());
+    host.files
+        .insert(String::from("/users/bob/notes.txt"), String::new());
+    let mut sh = Shell::new(host);
+    sh.set_home_and_cwd("/users/bob");
+    sh.eval_line("def my_helper() { return 1 }", false).unwrap();
+
+    // Unique command completion (builtin, user function, /apps entry).
+    assert_eq!(
+        complete_line("sou", &mut sh),
+        Completion::Unique {
+            replace_len: 3,
+            text: String::from("source"),
+            is_dir: false,
+        }
+    );
+    assert_eq!(
+        complete_line("my_h", &mut sh),
+        Completion::Unique {
+            replace_len: 4,
+            text: String::from("my_helper"),
+            is_dir: false,
+        }
+    );
+    assert_eq!(
+        complete_line("gre", &mut sh),
+        Completion::Unique {
+            replace_len: 3,
+            text: String::from("greet"),
+            is_dir: false,
+        }
+    );
+
+    // Common prefix completion for multiple builtins (`ns_create`, `ns_clone`).
+    assert_eq!(
+        complete_line("ns_", &mut sh),
+        Completion::Common {
+            replace_len: 3,
+            prefix: String::from("ns_c"),
+            matches: vec![String::from("ns_clone"), String::from("ns_create")],
+        }
+    );
+
+    // Quoted path completion with `~` and directory detection.
+    assert_eq!(
+        complete_line("cat(\"~/not", &mut sh),
+        Completion::Unique {
+            replace_len: 5,
+            text: String::from("~/notes.txt"),
+            is_dir: false,
+        }
+    );
+    assert_eq!(
+        complete_line("ls(\"/sy", &mut sh),
+        Completion::Unique {
+            replace_len: 3,
+            text: String::from("/sys"),
+            is_dir: true,
+        }
+    );
+
+    // Bare path completion outside quotes.
+    assert_eq!(
+        complete_line("/apps/gr", &mut sh),
+        Completion::Unique {
+            replace_len: 8,
+            text: String::from("/apps/greet"),
+            is_dir: false,
+        }
+    );
 }

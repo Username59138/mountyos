@@ -5,8 +5,11 @@
 
 mod ast;
 mod builtins;
+mod complete;
 mod lex;
 mod parse;
+
+pub use complete::{complete_line, Completion};
 
 use alloc::{
     collections::BTreeMap,
@@ -231,6 +234,48 @@ impl<H: Host> Shell<H> {
         }
     }
 
+    pub fn set_args(&mut self, args: Vec<String>) {
+        self.globals.insert(
+            String::from("args"),
+            Value::List(args.into_iter().map(Value::Str).collect()),
+        );
+    }
+
+    pub(super) fn func_names(&self) -> Vec<String> {
+        self.funcs.keys().cloned().collect()
+    }
+
+    pub(super) fn var_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.globals.keys().cloned().collect();
+        if let Some(frame) = self.locals.last() {
+            names.extend(frame.keys().cloned());
+        }
+        names
+    }
+
+    pub(super) fn path_dirs(&self) -> Vec<String> {
+        match self.get_var("path") {
+            Some(Value::List(items)) => items
+                .into_iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn eval_script(&mut self, input: &str) -> Result<Value, String> {
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(String::from("maximum call depth exceeded"));
+        }
+        self.depth += 1;
+        let res = self.eval_line(input, false);
+        self.depth -= 1;
+        res
+    }
+
     pub fn eval_line(&mut self, input: &str, interactive: bool) -> Result<Value, String> {
         let tokens = lex(input)?;
         if tokens.is_empty() {
@@ -274,14 +319,27 @@ impl<H: Host> Shell<H> {
         }
     }
 
-    pub(super) fn resolve_path(&self, raw: &str) -> Result<String, String> {
+    pub fn resolve_path(&self, raw: &str) -> Result<String, String> {
         let mut parts: Vec<&str> = Vec::new();
-        if !raw.starts_with('/') {
+        let rest = if raw == "~" {
+            for p in self.home.split('/').filter(|s| !s.is_empty()) {
+                parts.push(p);
+            }
+            ""
+        } else if let Some(tail) = raw.strip_prefix("~/") {
+            for p in self.home.split('/').filter(|s| !s.is_empty()) {
+                parts.push(p);
+            }
+            tail
+        } else if raw.starts_with('/') {
+            raw
+        } else {
             for p in self.cwd.split('/').filter(|s| !s.is_empty()) {
                 parts.push(p);
             }
-        }
-        for p in raw.split('/') {
+            raw
+        };
+        for p in rest.split('/') {
             match p {
                 "" | "." => (),
                 ".." => {
@@ -483,7 +541,77 @@ impl<H: Host> Shell<H> {
                 args,
                 kwargs,
             } => self.eval_call(target, args, kwargs, in_stmt),
+            Expr::Pipe {
+                input,
+                target,
+                args,
+                kwargs,
+            } => self.eval_pipe(input, target, args, kwargs, in_stmt),
         }
+    }
+
+    fn eval_pipe(
+        &mut self,
+        input: &Expr,
+        target: &CallTarget,
+        raw_args: &[Expr],
+        raw_kwargs: &[(String, Expr)],
+        in_stmt: bool,
+    ) -> Result<Value, String> {
+        let piped = self.eval_expr(input, false)?;
+        let mut args = Vec::with_capacity(raw_args.len() + 1);
+        for a in raw_args {
+            args.push(self.eval_expr(a, false)?);
+        }
+        let mut kwargs = Vec::with_capacity(raw_kwargs.len() + 1);
+        for (k, v) in raw_kwargs {
+            kwargs.push((k.clone(), self.eval_expr(v, false)?));
+        }
+
+        match target {
+            CallTarget::Name(name) if self.funcs.contains_key(name) => {
+                let func = self.funcs.get(name).cloned().unwrap();
+                args.insert(0, piped);
+                self.call_user_func(name, &func, args, &kwargs)
+            }
+            CallTarget::Name(name) if builtins::is_builtin(name) => {
+                args.insert(0, piped);
+                self.try_builtin(name, &args, &kwargs, in_stmt)?
+                    .ok_or_else(|| format!("unknown command or function '{name}'"))
+            }
+            CallTarget::Path(path) => {
+                let resolved = self.resolve_path(path)?;
+                self.run_piped_external(&resolved, piped, &args, kwargs, in_stmt)
+            }
+            CallTarget::Name(name) => {
+                if let Some(bin_path) = self.find_in_path(name) {
+                    self.run_piped_external(&bin_path, piped, &args, kwargs, in_stmt)
+                } else {
+                    Err(format!("unknown command or function '{name}'"))
+                }
+            }
+        }
+    }
+
+    fn run_piped_external(
+        &mut self,
+        path: &str,
+        piped: Value,
+        args: &[Value],
+        mut kwargs: Vec<(String, Value)>,
+        in_stmt: bool,
+    ) -> Result<Value, String> {
+        if kwargs.iter().any(|(k, _)| k == "input" || k == "stdin") {
+            return Err(String::from(
+                "piped call cannot also specify 'input' or 'stdin'",
+            ));
+        }
+        let mut text = piped.display_string();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        kwargs.push((String::from("input"), Value::Str(text)));
+        self.run_external(path, args, &kwargs, in_stmt)
     }
 
     fn eval_call(
@@ -571,16 +699,10 @@ impl<H: Host> Shell<H> {
     }
 
     fn find_in_path(&mut self, name: &str) -> Option<String> {
-        let dirs = match self.get_var("path") {
-            Some(Value::List(items)) => items
-                .into_iter()
-                .filter_map(|v| match v {
-                    Value::Str(s) => Some(s),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            _ => return None,
-        };
+        let dirs = self.path_dirs();
+        if dirs.is_empty() {
+            return None;
+        }
         self.host.resolve_command(name, &dirs)
     }
 

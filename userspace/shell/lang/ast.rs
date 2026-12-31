@@ -54,6 +54,12 @@ pub(super) enum Expr {
         args: Vec<Expr>,
         kwargs: Vec<(String, Expr)>,
     },
+    Pipe {
+        input: Box<Expr>,
+        target: CallTarget,
+        args: Vec<Expr>,
+        kwargs: Vec<(String, Expr)>,
+    },
 }
 
 #[derive(Debug, Clone)]

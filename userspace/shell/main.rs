@@ -9,7 +9,7 @@ mod lang;
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write as _;
-use lang::{ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo};
+use lang::{complete_line, Completion, ExecOptions, ExecResult, Host, OutputMode, Shell, StatInfo};
 use libmounty::{
     abi,
     args::Args,
@@ -277,6 +277,7 @@ fn replace_line(stdout: &mut Fd, buf: &mut Vec<u8>, cursor: &mut usize, text: &s
 
 enum Key {
     Char(u8),
+    Tab,
     Enter,
     Backspace,
     Delete,
@@ -353,7 +354,8 @@ fn read_key(stdin: &Fd, prev_cr: &mut bool) -> Option<Key> {
                 },
                 _ => Key::Ignore,
             },
-            b' '..=b'~' | b'\t' => Key::Char(b),
+            b'\t' => Key::Tab,
+            b' '..=b'~' => Key::Char(b),
             _ => Key::Ignore,
         });
     }
@@ -365,9 +367,30 @@ enum ReadStatus {
     Eof,
 }
 
+fn apply_completion(
+    stdout: &mut Fd,
+    buf: &mut Vec<u8>,
+    cursor: &mut usize,
+    replace_len: usize,
+    replacement: &str,
+) {
+    let start = cursor.saturating_sub(replace_len);
+    let rep = replacement.as_bytes();
+    let new_len = buf.len() - (*cursor - start) + rep.len();
+    if new_len > MAX_LINE_LEN {
+        return;
+    }
+    move_left(stdout, *cursor - start);
+    buf.splice(start..*cursor, rep.iter().copied());
+    *cursor = start + rep.len();
+    let _ = stdout.write_all(&buf[start..]);
+    let _ = stdout.write_all(b"\x1b[K");
+    move_left(stdout, buf.len() - *cursor);
+}
+
 fn read_line(
     stdin: &Fd,
-    stdout: &mut Fd,
+    shell: &mut Shell<OsHost>,
     prompt: &str,
     history: &[String],
     out: &mut String,
@@ -384,24 +407,76 @@ fn read_line(
             return ReadStatus::Eof;
         };
         match key {
+            Key::Tab => {
+                if let Ok(before) = core::str::from_utf8(&buf[..cursor]) {
+                    match complete_line(before, shell) {
+                        Completion::None => (),
+                        Completion::Unique {
+                            replace_len,
+                            mut text,
+                            is_dir,
+                        } => {
+                            if is_dir && !text.ends_with('/') {
+                                text.push('/');
+                            }
+                            apply_completion(
+                                &mut shell.host.stdout,
+                                &mut buf,
+                                &mut cursor,
+                                replace_len,
+                                &text,
+                            );
+                        }
+                        Completion::Common {
+                            replace_len,
+                            prefix,
+                            matches,
+                        } => {
+                            if prefix.len() > replace_len {
+                                apply_completion(
+                                    &mut shell.host.stdout,
+                                    &mut buf,
+                                    &mut cursor,
+                                    replace_len,
+                                    &prefix,
+                                );
+                            } else {
+                                let stdout = &mut shell.host.stdout;
+                                let _ = stdout.write_all(b"\n");
+                                for (i, m) in matches.iter().enumerate() {
+                                    if i > 0 {
+                                        let _ = stdout.write_all(b"  ");
+                                    }
+                                    let _ = stdout.write_all(m.as_bytes());
+                                }
+                                let _ = stdout.write_all(b"\n");
+                                let _ = stdout.write_all(prompt.as_bytes());
+                                let _ = stdout.write_all(&buf);
+                                move_left(stdout, buf.len() - cursor);
+                            }
+                        }
+                    }
+                }
+            }
             Key::Enter => {
-                let _ = stdout.write_all(b"\n");
+                let _ = shell.host.stdout.write_all(b"\n");
                 if let Ok(s) = core::str::from_utf8(&buf) {
                     out.push_str(s);
                 }
                 return ReadStatus::Line;
             }
             Key::CtrlC => {
-                let _ = stdout.write_all(b"^C\n");
+                let _ = shell.host.stdout.write_all(b"^C\n");
                 return ReadStatus::Cancel;
             }
             Key::CtrlD => {
                 if buf.is_empty() {
-                    let _ = stdout.write_all(b"\n");
+                    let _ = shell.host.stdout.write_all(b"\n");
                     return ReadStatus::Eof;
                 }
             }
             Key::CtrlL => {
+                let stdout = &mut shell.host.stdout;
                 let _ = stdout.write_all(b"\x1b[2J\x1b[H");
                 let _ = stdout.write_all(prompt.as_bytes());
                 let _ = stdout.write_all(&buf);
@@ -410,24 +485,24 @@ fn read_line(
             Key::Left => {
                 if cursor > 0 {
                     cursor -= 1;
-                    move_left(stdout, 1);
+                    move_left(&mut shell.host.stdout, 1);
                 }
             }
             Key::Right => {
                 if cursor < buf.len() {
                     cursor += 1;
-                    move_right(stdout, 1);
+                    move_right(&mut shell.host.stdout, 1);
                 }
             }
             Key::Home => {
                 if cursor > 0 {
-                    move_left(stdout, cursor);
+                    move_left(&mut shell.host.stdout, cursor);
                     cursor = 0;
                 }
             }
             Key::End => {
                 if cursor < buf.len() {
-                    move_right(stdout, buf.len() - cursor);
+                    move_right(&mut shell.host.stdout, buf.len() - cursor);
                     cursor = buf.len();
                 }
             }
@@ -440,7 +515,12 @@ fn read_line(
                         }
                     }
                     hist_idx -= 1;
-                    replace_line(stdout, &mut buf, &mut cursor, &history[hist_idx]);
+                    replace_line(
+                        &mut shell.host.stdout,
+                        &mut buf,
+                        &mut cursor,
+                        &history[hist_idx],
+                    );
                 }
             }
             Key::Down => {
@@ -451,11 +531,12 @@ fn read_line(
                     } else {
                         history[hist_idx].as_str()
                     };
-                    replace_line(stdout, &mut buf, &mut cursor, next);
+                    replace_line(&mut shell.host.stdout, &mut buf, &mut cursor, next);
                 }
             }
             Key::Backspace => {
                 if cursor > 0 {
+                    let stdout = &mut shell.host.stdout;
                     cursor -= 1;
                     buf.remove(cursor);
                     move_left(stdout, 1);
@@ -466,6 +547,7 @@ fn read_line(
             }
             Key::Delete => {
                 if cursor < buf.len() {
+                    let stdout = &mut shell.host.stdout;
                     buf.remove(cursor);
                     let _ = stdout.write_all(&buf[cursor..]);
                     let _ = stdout.write_all(b"\x1b[K");
@@ -476,6 +558,7 @@ fn read_line(
                 if buf.len() >= MAX_LINE_LEN {
                     continue;
                 }
+                let stdout = &mut shell.host.stdout;
                 if cursor == buf.len() {
                     buf.push(b);
                     cursor += 1;
@@ -498,29 +581,69 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
     let mut args = unsafe { Args::from_raw(argc, ptr, len) };
     let mut start_cwd: Option<String> = None;
     let mut user_name: Option<String> = None;
+    let mut eval_code: Option<String> = None;
+    let mut script_path: Option<String> = None;
+    let mut script_args: Vec<String> = Vec::new();
+    let mut parse_flags = true;
+    let mut usage_err: Option<&'static str> = None;
+
     while let Some(arg) = args.next() {
-        match arg {
-            "--cwd" => {
-                if let Some(d) = args.next() {
-                    start_cwd = Some(String::from(d));
-                }
-            }
-            "--user" => {
-                if let Some(u) = args.next() {
-                    user_name = Some(String::from(u));
-                }
-            }
-            _ => (),
+        if let Some(_) = &script_path {
+            script_args.push(String::from(arg));
+            continue;
         }
+        if parse_flags {
+            match arg {
+                "--" => {
+                    parse_flags = false;
+                    continue;
+                }
+                "--cwd" => {
+                    let Some(d) = args.next() else {
+                        usage_err = Some("sh: --cwd requires a directory");
+                        break;
+                    };
+                    start_cwd = Some(String::from(d));
+                    continue;
+                }
+                "--user" => {
+                    let Some(u) = args.next() else {
+                        usage_err = Some("sh: --user requires a username");
+                        break;
+                    };
+                    user_name = Some(String::from(u));
+                    continue;
+                }
+                "-c" => {
+                    let Some(code) = args.next() else {
+                        usage_err = Some("sh: -c requires a command string");
+                        break;
+                    };
+                    eval_code = Some(String::from(code));
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    usage_err =
+                        Some("usage: sh [--cwd dir] [--user name] [-c code | script [args...]]");
+                    break;
+                }
+                _ => (),
+            }
+        }
+        script_path = Some(String::from(arg));
     }
 
-    let Ok(stdin) = io::open_stdin() else {
-        sys::exit(1);
-    };
     let Ok(mut stdout) = io::open_stdout() else {
         sys::exit(2);
     };
-    let _ = writeln!(stdout, "MountyOS sh (type help() for commands)");
+    if let Some(err) = usage_err {
+        let _ = writeln!(stdout, "{err}");
+        sys::exit(1);
+    }
+    if eval_code.is_some() && script_path.is_some() {
+        let _ = writeln!(stdout, "sh: cannot specify both -c and a script file");
+        sys::exit(1);
+    }
 
     let mut shell = Shell::new(OsHost::new(stdout));
     if let Some(dir) = &start_cwd {
@@ -528,6 +651,53 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
             shell.set_home_and_cwd(dir);
         }
     }
+
+    if let Some(code) = eval_code {
+        match shell.eval_line(&code, false) {
+            Ok(_) => sys::exit(0),
+            Err(err) => {
+                let msg = format!("sh: {err}\n");
+                shell.host.write_out(&msg);
+                sys::exit(1);
+            }
+        }
+    }
+
+    if let Some(path) = script_path {
+        let resolved = match shell.resolve_path(&path) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!("sh: {err}\n");
+                shell.host.write_out(&msg);
+                sys::exit(1);
+            }
+        };
+        let src = match shell.host.read_file(&resolved) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("sh: {path}: {err}\n");
+                shell.host.write_out(&msg);
+                sys::exit(1);
+            }
+        };
+        shell.set_args(script_args);
+        match shell.eval_script(&src) {
+            Ok(_) => sys::exit(0),
+            Err(err) => {
+                let msg = format!("sh: {err}\n");
+                shell.host.write_out(&msg);
+                sys::exit(1);
+            }
+        }
+    }
+
+    let Ok(stdin) = io::open_stdin() else {
+        sys::exit(1);
+    };
+    shell
+        .host
+        .write_out("MountyOS sh (type help() for commands)\n");
+
     let mut history: Vec<String> = Vec::new();
     let mut pending = String::new();
     let mut line = String::new();
@@ -546,7 +716,7 @@ pub extern "C" fn _start(argc: usize, ptr: *const u8, len: usize) -> ! {
         shell.host.write_out(&prompt);
         match read_line(
             &stdin,
-            &mut shell.host.stdout,
+            &mut shell,
             &prompt,
             &history,
             &mut line,

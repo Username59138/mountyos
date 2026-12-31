@@ -92,6 +92,19 @@ def main():
                             b'h = /apps/head("-n", "1", input=cat("/tmp/lines"))\n',
                             b'g = /apps/grep("-i", "-n", "gamma", input=cat("/tmp/lines"))\n',
                             b'echo(f"wc=[{w}] head=[{h}] grep=[{g}]")\n',
+                            b'p = cat("/tmp/lines") |> /apps/grep("-i", "gamma") |> /apps/wc()\n',
+                            b'echo(f"pipe=[{p}]")\n',
+                            b'cat("/sys/version")\n',
+                            b'cat("/sys/cpu")\n',
+                            b'cat("/sys/time")\n',
+                            b'sysinfo("--plain")\n',
+                            b'/apps/sh("-c", "echo(\\"SH_C_OK\\")")\n',
+                            b'write("~/test.msh", "echo(f\\"SCRIPT_{args[0]}\\")\\n")\n',
+                            b'/apps/sh("/orig/test.msh", "ARG1")\n',
+                            b'write("~/src.msh", "src_val = 77\\n")\n',
+                            b'source("~/src.msh")\n',
+                            b'echo(f"src={src_val}")\n',
+                            b'ec\t("TAB_OK")\n',
                             b'orig("status")\n',
                             b'users("add", "bob", "secret")\n',
                             b'users("list")\n',
@@ -122,6 +135,8 @@ def main():
                         lines = [
                             b'cat("/users/bob/mount")\n',
                             b'write("/users/bob/mount", "hack")\n',
+                            b'cat("/sys/version")\n',
+                            b'write("/sys/time", "hack")\n',
                             b'orig("status")\n',
                             b'stat("/cfg")\n',
                             b'stat("/cfg/passwd")\n',
@@ -149,7 +164,7 @@ def main():
                         args.shell
                         and sent == "bob_su_exit"
                         and "NESTED_SU_OK" in data
-                        and data.count("bob:/users/bob> ") >= 8
+                        and data.count("bob:/users/bob> ") >= 10
                     ):
                         vm.stdin.write(b'exit(0)\n')
                         vm.stdin.flush()
@@ -251,6 +266,15 @@ def main():
             "id:     org.mountyos.echo",
             "mpm_ok",
             "wc=[3 3 17] head=[alpha] grep=[3:GAMMA]",
+            "pipe=[1 1 6]",
+            "MountyOS 0.0.1 (x86_64)",
+            "apic xapic",
+            " UTC\n",
+            "os:     MountyOS 0.0.1 (x86_64)",
+            "SH_C_OK",
+            "SCRIPT_ARG1",
+            "src=77",
+            "TAB_OK",
             "account:  orig",
             "created user 'bob'",
             "bob\t/users/bob",

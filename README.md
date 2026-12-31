@@ -43,7 +43,8 @@ A persistent [init](userspace/init/main.rs) (PID 1) starts system services (`log
   regains the CPU and removes the child through its process group. A second
   child exchanges requests and shared pages with a userspace service.
 - After these isolated checks, the kernel unpacks `initramfs.tar` into the RAM VFS,
-  publishes `/proc/sys` and `/cons`, and launches persistent PID 1 (`/init`).
+  publishes `/proc/sys`, `/sys` (version, CPU, memory, uptime, CMOS RTC time) and `/cons`,
+  and launches persistent PID 1 (`/init`).
   `init` creates the initial directories (including `/orig`, `/users`, `/cfg`, `/srv`),
   binds `/io/stdin` and `/io/stdout`, starts `logd` (`/srv/log`) and `tuidd` (`/srv/tuid`),
   prints `MOUNTY_BOOT_OK`, adopts orphaned processes and supervises `/apps/login`.
@@ -171,7 +172,7 @@ tuid("orig", "status")
 Run `make run` (defaults to `SMP=2`, override with `make run SMP=4`) to boot into `login:`
 (type `orig` and press Enter for the empty password, directly in the QEMU window or host terminal).
 See [docs/SHELL.md](docs/SHELL.md) for the full language syntax, installed `/apps` utilities
-(`mpm`, `users`, `orig`, `tuid`, `su`, `cat`, `wc`, `head`, `grep`), built-ins and keybindings.
+(`mpm`, `sysinfo`, `users`, `orig`, `tuid`, `su`, `cat`, `wc`, `head`, `grep`), built-ins and keybindings.
 Run `make tty` to build the standalone diagnostic `build/tty.iso` serial echo image.
 
 ### Kernel panic

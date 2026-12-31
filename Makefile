@@ -83,7 +83,8 @@ build/init: userspace/init/main.rs build/user/liblibmounty.rlib build/user/libli
 
 SHELL_SRCS := userspace/shell/main.rs userspace/shell/lang/mod.rs \
     userspace/shell/lang/ast.rs userspace/shell/lang/lex.rs \
-    userspace/shell/lang/parse.rs userspace/shell/lang/builtins.rs
+    userspace/shell/lang/parse.rs userspace/shell/lang/builtins.rs \
+    userspace/shell/lang/complete.rs
 
 build/sh: $(SHELL_SRCS) build/user/liblibmounty.rlib build/user/liblibmpm.rlib abi/user.ld rust-toolchain.toml
 	mkdir -p build
@@ -191,9 +192,16 @@ build/su: userspace/utils/su.rs build/user/liblibmounty.rlib build/user/liblibus
 	    --extern libuser=build/user/liblibuser.rlib \
 	    userspace/utils/su.rs -o build/su
 
-APPS := sh echo logd tuidd mpm cat wc head grep login users orig tuid su
+build/sysinfo: userspace/utils/sysinfo.rs build/user/liblibmounty.rlib abi/user.ld rust-toolchain.toml
+	mkdir -p build
+	rustc $(USER_FLAGS) -Cstrip=symbols -Clink-arg=--no-pie \
+	    -Clink-arg=-Tabi/user.ld -Clink-arg=-zmax-page-size=4096 \
+	    -L dependency=build/user --extern libmounty=build/user/liblibmounty.rlib \
+	    userspace/utils/sysinfo.rs -o build/sysinfo
 
-build/initramfs.tar: build/init build/sh build/echo build/logd build/tuidd build/mpm build/cat build/wc build/head build/grep build/login build/users build/orig build/tuid build/su
+APPS := sh echo logd tuidd mpm cat wc head grep login users orig tuid su sysinfo
+
+build/initramfs.tar: build/init build/sh build/echo build/logd build/tuidd build/mpm build/cat build/wc build/head build/grep build/login build/users build/orig build/tuid build/su build/sysinfo
 	rm -rf build/initramfs
 	mkdir -p build/initramfs
 	cp build/init build/initramfs/init
@@ -243,7 +251,7 @@ STANDALONE_RS := userspace/init/main.rs $(SHELL_SRCS) userspace/utils/echo.rs \
     userspace/utils/mpm.rs userspace/utils/cat.rs userspace/utils/wc.rs \
     userspace/utils/head.rs userspace/utils/grep.rs userspace/utils/login.rs \
     userspace/utils/users.rs userspace/utils/orig.rs userspace/utils/tuid.rs \
-    userspace/utils/su.rs userspace/daemons/logd.rs userspace/daemons/tuidd.rs \
+    userspace/utils/su.rs userspace/utils/sysinfo.rs userspace/daemons/logd.rs userspace/daemons/tuidd.rs \
     tests/elf.rs tests/libmounty.rs tests/libmpm.rs tests/libuser.rs tests/ring3.rs \
     tests/shell.rs tests/tar.rs tests/terminal.rs tests/vfs.rs
 
